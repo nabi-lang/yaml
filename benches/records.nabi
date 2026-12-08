@@ -1,0 +1,54 @@
+// Parse and write a large YAML document: a sequence of records in
+// block style, and the same data in flow style.
+
+use core::bench::Bench;
+use core::hint::black_box;
+
+#[derive(pkg::Yaml)]
+struct Record {
+    id: i64;
+    name: str;
+    enabled: bool;
+    ratio: f64;
+    tags: List<str>;
+    note: str;
+}
+
+// ~2000 records, ~260 KB.
+fn bench_doc() -> str {
+    let b = StrBuf::new();
+    for i in 0..2000 {
+        b.push_str(f"- id: {i}\n  name: host-{i}\n  enabled: true\n  ratio: {i}.5\n");
+        b.push_str("  tags: [a, b, c]\n  note: \"lorem ipsum: dolor sit amet\"\n  text: |\n    line one\n    line two\n");
+    }
+    b.to_str()
+}
+
+#[bench]
+fn parse_block(b: Bench) {
+    let s = bench_doc();
+    b.set_bytes(s.len() as i64);
+    b.iter(|| try pkg::parse(black_box(s)) catch e { panic(f"{e}"); });
+}
+
+#[bench]
+fn parse_flow(b: Bench) {
+    let s = (try pkg::parse(bench_doc()) catch e { panic(f"{e}"); }).to_str(pkg::Options { flow: true });
+    b.set_bytes(s.len() as i64);
+    b.iter(|| try pkg::parse(black_box(s)) catch e { panic(f"{e}"); });
+}
+
+#[bench]
+fn write_block(b: Bench) {
+    let v = try pkg::parse(bench_doc()) catch e { panic(f"{e}"); };
+    b.iter(|| black_box(v).to_str());
+}
+
+#[bench]
+fn encode_typed(b: Bench) {
+    let rs: List<Record> = List::new();
+    for i in 0..2000 {
+        rs.push(Record { id: i, name: f"host-{i}", enabled: true, ratio: 0.5, tags: ["a", "b"], note: "lorem: ipsum" });
+    }
+    b.iter(|| pkg::to_str(black_box(rs)));
+}

@@ -1,0 +1,156 @@
+// The core schema, the value tree and its API, anchors and aliases,
+// documents, tags and limits.
+
+use sup::{canon, err_of, expect, yaml};
+use pkg::{Mapping, ReadOptions, Value};
+
+fn num(n: i64) -> Value { Value::Int(Int::from(n)) }
+
+#[test]
+fn core_schema_scalars() {
+    let cases = [
+        ("~", "null"), ("null", "null"), ("Null", "null"), ("NULL", "null"), ("", "null"),
+        ("true", "true"), ("True", "true"), ("TRUE", "true"), ("false", "false"), ("FALSE", "false"),
+        ("0", "0"), ("-17", "-17"), ("+12", "12"), ("007", "7"), ("0o17", "15"), ("0x1F", "31"), ("0xff", "255"),
+        ("123456789012345678901234567890", "123456789012345678901234567890"),
+        (".inf", "F7ff0000000000000"), ("-.Inf", "Ffff0000000000000"), ("+.INF", "F7ff0000000000000"), (".NaN", "F.nan"),
+        ("1.5", "F3ff8000000000000"), (".5", "F3fe0000000000000"), ("1.", "F3ff0000000000000"), ("-0.0", "F8000000000000000"),
+        ("1e3", "F408f400000000000"), ("2.5E-1", "F3fd0000000000000"),
+        // not the core schema's forms: strings
+        ("yes", "\"yes\""), ("on", "\"on\""), ("0b101", "\"0b101\""), ("0O17", "\"0O17\""), ("1_000", "\"1_000\""),
+        ("0x", "\"0x\""), ("+", "\"+\""), (".", "\".\""), ("1e", "\"1e\""), ("nan", "\"nan\""), ("tRue", "\"tRue\""),
+        ("12:30", "\"12:30\""), ("2001-12-14", "\"2001-12-14\""), ("- 1", "[1]"),
+    ];
+    for (s, want) in cases {
+        let got = canon(yaml(s));
+        expect(got == want, f"{s:?}: got {got}, want {want}");
+    }
+}
+
+#[test]
+fn quoted_and_block_scalars_stay_strings() {
+    expect(yaml("'123'") == Value::Str("123"), "single");
+    expect(yaml("\"true\"") == Value::Str("true"), "double");
+    expect(yaml("|\n  null\n") == Value::Str("null\n"), "literal");
+    expect(yaml(">-\n  1.5\n") == Value::Str("1.5"), "folded");
+}
+
+#[test]
+fn tags() {
+    expect(yaml("!!str 12") == Value::Str("12"), "!!str");
+    expect(yaml("!!float 3") == Value::Float(3.0), "!!float on an int");
+    expect(yaml("!!int '42'") == num(42), "!!int on a quoted scalar");
+    expect(yaml("!!bool \"false\"") == Value::Bool(false), "!!bool");
+    expect(yaml("!!null ''") == Value::Null, "!!null");
+    expect(yaml("! 12") == Value::Str("12"), "non-specific");
+    expect(yaml("!local 12") == Value::Str("12"), "an unknown tag: a string");
+    expect(yaml("!<tag:yaml.org,2002:int> 5") == num(5), "verbatim");
+    expect(yaml("%TAG !e! tag:example.com,2000:\n---\n!e!x [1]") == Value::Seq([num(1)]), "declared handle on a sequence");
+    expect(yaml("!!set {a, b}").get("a") == Value::Null, "!!set reads as a mapping");
+    expect(err_of("!!int x").contains("`x` is not an int"), err_of("!!int x"));
+    expect(err_of("!!float [1]").contains("does not fit a sequence"), "!!float on a sequence");
+    expect(err_of("!!seq a").contains("does not fit a scalar"), "!!seq on a scalar");
+    expect(err_of("!e!x 1").contains("not declared"), "undeclared handle");
+}
+
+#[test]
+fn value_api() {
+    let v = yaml("name: geom\nsizes: [1, 2.5]\n? [a, b]\n: pair\n1: one\n");
+    expect(v.kind() == "mapping", "kind");
+    expect(v.get("name")?.as_str() == "geom", "get");
+    expect(v.get("sizes")?.at(1)?.as_f64() == 2.5, "at");
+    expect(v.get("sizes")?.at(0)?.as_int() == Int::from(1), "as_int");
+    expect(v.get("nope") is none && v.at(0) is none, "missing");
+    let m = v.as_map() ?? Mapping::new();
+    expect(m.len() == 4, "len");
+    expect(m.get_value(Value::Seq([Value::Str("a"), Value::Str("b")]))?.as_str() == "pair", "a sequence key");
+    expect(m.get_value(num(1))?.as_str() == "one", "an int key");
+    expect(m.get("1") is none, "the int key 1 is not the string key \"1\"");
+    expect(m.keys()[0] == Value::Str("name") && m.values()[0] == Value::Str("geom"), "order");
+    expect(f"{yaml("[a, {b: 1}]")}" == "[a, {b: 1}]", "Display");
+}
+
+#[test]
+fn mapping_edit_and_equality() {
+    let m = Mapping::new();
+    m.set("b", num(1));
+    m.set("a", num(2));
+    m.set("b", num(3));
+    expect(m.keys() == [Value::Str("b"), Value::Str("a")], "an existing key keeps its place");
+    expect(m.get("b") == num(3), "replaced");
+    expect(m.remove(Value::Str("b")) == num(3) && m.len() == 1 && m.get("a") == num(2), "remove");
+    expect(m.remove(Value::Str("zz")) is none, "remove a missing key");
+    m.set("c", num(4));
+    expect(m.get("c") == num(4) && m.keys()[1] == Value::Str("c"), "index after remove");
+    // equality ignores order
+    expect(yaml("{a: 1, b: 2}") == yaml("{b: 2, a: 1}"), "order-free equality");
+    expect(yaml("{a: 1, b: 2}") != yaml("{a: 1, b: 3}"), "values differ");
+    let c = m.clone();
+    c.set("d", num(5));
+    expect(m.len() == 2 && c.len() == 3, "clone has its own entries");
+    // keys of different kinds stay apart; -0.0 and 0.0 are one key
+    expect(yaml("{1: a, '1': b, true: c, 'true': d}").as_map()?.len() == 4, "kinds");
+    expect(err_of("{0.0: a, -0.0: b}").contains("appears twice"), "zeros");
+}
+
+#[test]
+fn anchors_and_aliases() {
+    let v = yaml("base: &b {x: 1, y: [2]}\ncopy: *b\n");
+    expect(v.get("copy") == v.get("base"), "alias");
+    // a copy: changing one leaves the other
+    let ys = v.get("copy")?.get("y")?.as_seq() ?? [];
+    ys.push(num(3));
+    expect(v.get("base")?.get("y")?.as_seq()?.len() == 1, "aliases do not share");
+    expect(yaml("- &a x\n- *a\n- &a y\n- *a") == Value::Seq([Value::Str("x"), Value::Str("x"), Value::Str("y"), Value::Str("y")]), "an anchor may be redefined");
+    expect(err_of("- *nope").contains("names no anchor"), "unknown alias");
+    expect(err_of("&a [*a]").contains("names no anchor"), "a node cannot hold its own alias");
+    expect(err_of("--- &a x\n--- *a").contains("names no anchor"), "anchors end with their document");
+    expect(err_of("&a &b x").contains("at most one anchor"), "two anchors");
+    // `<<` is an ordinary key
+    expect(yaml("a: &a {x: 1}\nb: {<<: *a}").get("b")?.get("<<")?.get("x") == num(1), "merge key");
+}
+
+#[test]
+fn alias_bomb() {
+    let s = StrBuf::new();
+    s.push_str("a: &a [x, x, x, x, x, x, x, x, x, x]\n");
+    let prev = "a";
+    for c in ["b", "c", "d", "e", "f", "g", "h", "i"] {
+        s.push_str(f"{c}: &{c} [*{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}]\n");
+        prev = c;
+    }
+    let e = err_of(s.to_str());
+    expect(e.contains("more than 1000000 nodes"), e);
+    // a lower limit, and one the document fits
+    let small = "a: &a [1, 2, 3]\nb: [*a, *a]\n";
+    _ = try pkg::parse(small, ReadOptions { max_nodes: 10 }) catch e {
+        expect(f"{e}".contains("more than 10 nodes"), f"{e}");
+        _ = try! pkg::parse(small, ReadOptions { max_nodes: 20 });
+        return;
+    };
+    panic("the limit was not applied");
+}
+
+#[test]
+fn depth_limit() {
+    let deep = "[".repeat(pkg::MAX_DEPTH + 1) + "]".repeat(pkg::MAX_DEPTH + 1);
+    expect(err_of(deep).contains("nest deeper"), "flow depth");
+    let ok = "[".repeat(100) + "]".repeat(100);
+    _ = yaml(ok);
+}
+
+#[test]
+fn documents() {
+    expect(try! pkg::parse_all("").is_empty(), "no documents");
+    expect(try! pkg::parse_all("# only a comment\n").is_empty(), "a comment");
+    expect(yaml("") == Value::Null, "parse of nothing is null");
+    expect(try! pkg::parse_all("---\n---\n").len() == 2, "two empty documents");
+    let docs = try! pkg::parse_all("a: 1\n...\n%YAML 1.2\n--- b\n...\nbare\n");
+    expect(docs.len() == 3 && docs[1] == Value::Str("b") && docs[2] == Value::Str("bare"), "directives and bare documents");
+    expect(err_of("--- 1\n--- 2\n").contains("parse_all"), "parse takes one document");
+    expect(err_of("a: 1\n%YAML 1.2\n---\n").contains("must follow `...`"), "a directive needs `...` before it");
+    expect(err_of("%YAML 1.2\n%YAML 1.2\n---\n").contains("at most one"), "two %YAML");
+    expect(err_of("%YAML 2.0\n---\n").contains("not supported"), "YAML 2");
+    expect(yaml("\u{feff}a: 1").get("a") == num(1), "a byte order mark");
+    expect(yaml("a: 1\r\nb: 2\r\n").get("b") == num(2), "CRLF");
+}

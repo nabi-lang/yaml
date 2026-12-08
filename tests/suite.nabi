@@ -1,0 +1,60 @@
+//! Tests: yaml-test-suite (tests/valid.txt, tests/invalid.txt), the
+//! core schema, the writer and its round trips, typed decode / encode,
+//! and error messages.
+
+mod conformance;
+mod errors;
+mod schema;
+mod typed;
+mod write;
+
+use pkg::Value;
+
+pub fn expect(ok: bool, what: str) {
+    if !ok { panic(f"check failed: {what}"); }
+}
+
+/// `s` quoted as the fixtures' expected values are: `"`, `\` and
+/// control characters escaped.
+pub fn jstr(s: str) -> str {
+    let out = StrBuf::new();
+    out.push('"');
+    for c in s.chars() {
+        let n = c as u32;
+        if c == '"' {
+            out.push_str("\\\"");
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else if n < 0x20 || n == 0x7F {
+            out.push_str(f"\\u{n:04x}");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out.to_str()
+}
+
+/// The fixtures' canonical form of a value: floats as their bits.
+pub fn canon(v: Value) -> str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(b) => if b { "true" } else { "false" },
+        Value::Int(n) => f"{n}",
+        Value::Float(x) => if x.is_nan() { "F.nan" } else { f"F{x.to_bits():016x}" },
+        Value::Str(s) => jstr(s),
+        Value::Seq(xs) => "[" + xs.map(|x| canon(x)).to_list().join(",") + "]",
+        Value::Map(m) => "{" + m.entries().map(|(k, x)| canon(k) + ":" + canon(x)).to_list().join(",") + "}",
+    }
+}
+
+/// Read `s`, panicking with the error.
+pub fn yaml(s: str) -> Value {
+    try pkg::parse(s) catch e { panic(f"{e}\n{s}"); }
+}
+
+/// The message `s` fails with, `line:col: ..`.
+pub fn err_of(s: str) -> str {
+    _ = try pkg::parse(s) catch e { return f"{e}"; };
+    panic(f"no error for {s:?}");
+}

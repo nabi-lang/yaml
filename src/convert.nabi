@@ -1,0 +1,310 @@
+// ToYaml / FromYaml for the built-in types and collections.
+
+use pkg::*;
+
+impl ToYaml for Value {
+    fn to_yaml(self) -> Value { self }
+}
+
+impl FromYaml for Value {
+    fn from_yaml(v: Value) throws (YamlError) -> Value { v }
+}
+
+impl ToYaml for bool {
+    fn to_yaml(self) -> Value { Value::Bool(self) }
+}
+
+impl FromYaml for bool {
+    fn from_yaml(v: Value) throws (YamlError) -> bool {
+        match v {
+            Value::Bool(b) => b,
+            _ => throw mismatch::<bool>(v),
+        }
+    }
+}
+
+impl ToYaml for str {
+    fn to_yaml(self) -> Value { Value::Str(self) }
+}
+
+impl FromYaml for str {
+    fn from_yaml(v: Value) throws (YamlError) -> str {
+        match v {
+            Value::Str(s) => s,
+            _ => throw mismatch::<str>(v),
+        }
+    }
+}
+
+/// A one-character string.
+impl ToYaml for char {
+    fn to_yaml(self) -> Value { Value::Str(f"{self}") }
+}
+
+impl FromYaml for char {
+    fn from_yaml(v: Value) throws (YamlError) -> char {
+        if let s: str = v.as_str() {
+            let cs = s.chars();
+            if let c: char = cs.next() {
+                if cs.next() is none { return c; }
+            }
+        }
+        throw YamlError::new(f"expected char (a one-character string), found {v.kind()}");
+    }
+}
+
+impl ToYaml for Int {
+    fn to_yaml(self) -> Value { Value::Int(self) }
+}
+
+impl FromYaml for Int {
+    fn from_yaml(v: Value) throws (YamlError) -> int { try int_of::<int>(v) }
+}
+
+fn int_of<T>(v: Value) throws (YamlError) -> int {
+    match v {
+        Value::Int(n) => n,
+        _ => throw mismatch::<T>(v),
+    }
+}
+
+fn out_of_range<T>(n: int) -> YamlError {
+    YamlError::new(f"integer {n} is out of range for {T::type_name()}")
+}
+
+// ToYaml / FromYaml for every integer type.
+#[impl_macro(yaml_int)] @macro {
+    (@rep[sep = ","] { @t: ty }) => {
+        @for @t {
+            impl ToYaml for @t {
+                fn to_yaml(self) -> Value { Value::Int(Int::from(self)) }
+            }
+            impl FromYaml for @t {
+                fn from_yaml(v: Value) throws (YamlError) -> @t {
+                    let n = try int_of::<@t>(v);
+                    try @t::try_from(n) catch _ { throw out_of_range::<@t>(n); }
+                }
+            }
+        }
+    }
+}
+yaml_int!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+/// A float target takes an integer too.
+fn f64_of<T>(v: Value) throws (YamlError) -> f64 {
+    match v {
+        Value::Float(x) => x,
+        Value::Int(n) => n.to_f64(),
+        _ => throw mismatch::<T>(v),
+    }
+}
+
+impl ToYaml for f64 {
+    fn to_yaml(self) -> Value { Value::Float(self) }
+}
+
+impl FromYaml for f64 {
+    fn from_yaml(v: Value) throws (YamlError) -> f64 { try f64_of::<f64>(v) }
+}
+
+impl ToYaml for f32 {
+    // The shortest `f32` digits (`0.1`, not `0.10000000149011612`).
+    fn to_yaml(self) -> Value {
+        if !self.is_finite() { return Value::Float(self as f64); }
+        Value::Float(try f"{self:e}".parse::<f64>() catch _ { self as f64 })
+    }
+}
+
+impl FromYaml for f32 {
+    fn from_yaml(v: Value) throws (YamlError) -> f32 { (try f64_of::<f32>(v)) as f32 }
+}
+
+impl ToYaml for Float {
+    fn to_yaml(self) -> Value { Value::Float(self.to_f64()) }
+}
+
+impl FromYaml for Float {
+    fn from_yaml(v: Value) throws (YamlError) -> float { Float::from_f64(try f64_of::<float>(v)) }
+}
+
+impl<T: ToYaml> ToYaml for T | none {
+    fn to_yaml(self) -> Value {
+        match self {
+            none => Value::Null,
+            x: T => x.to_yaml(),
+        }
+    }
+}
+
+impl<T: FromYaml> FromYaml for T | none {
+    fn from_yaml(v: Value) throws (YamlError) -> T | none {
+        match v {
+            Value::Null => none,
+            _ => try T::from_yaml(v),
+        }
+    }
+
+    fn from_missing() throws (YamlError) -> T | none { none }
+}
+
+fn items_of<T>(v: Value) throws (YamlError) -> List<Value> {
+    match v {
+        Value::Seq(xs) => xs,
+        _ => throw mismatch::<T>(v),
+    }
+}
+
+impl<T: ToYaml> ToYaml for List<T> {
+    fn to_yaml(self) -> Value {
+        let out: List<Value> = List::with_capacity(self.len());
+        for x in self { out.push(x.to_yaml()); }
+        Value::Seq(out)
+    }
+}
+
+impl<T: FromYaml> FromYaml for List<T> {
+    fn from_yaml(v: Value) throws (YamlError) -> List<T> {
+        let xs = try items_of::<List<T>>(v);
+        let out: List<T> = List::with_capacity(xs.len());
+        let i = 0usize;
+        for x in xs {
+            out.push(try from_value_at::<T>(x, f"[{i}]"));
+            i += 1;
+        }
+        out
+    }
+}
+
+impl<T: ToYaml + Hash> ToYaml for Set<T> {
+    fn to_yaml(self) -> Value {
+        let out: List<Value> = List::with_capacity(self.len());
+        for x in self { out.push(x.to_yaml()); }
+        Value::Seq(out)
+    }
+}
+
+impl<T: FromYaml + Hash> FromYaml for Set<T> {
+    fn from_yaml(v: Value) throws (YamlError) -> Set<T> {
+        let out: Set<T> = Set::new();
+        for x in try List::<T>::from_yaml(v) { out.insert(x); }
+        out
+    }
+}
+
+impl<T: ToYaml, const N: usize> ToYaml for [T; N] {
+    fn to_yaml(self) -> Value {
+        let out: List<Value> = List::with_capacity(N);
+        for i in 0..N { out.push(self[i].to_yaml()); }
+        Value::Seq(out)
+    }
+}
+
+impl<T: FromYaml, const N: usize> FromYaml for [T; N] {
+    fn from_yaml(v: Value) throws (YamlError) -> [T; N] {
+        let xs = try List::<T>::from_yaml(v);
+        if xs.len() != N { throw YamlError::new(f"expected {N} items, found {xs.len()}"); }
+        // Each slot takes the next item: no element is copied.
+        let i = 0;
+        [(); N].map([ref i] |_| {
+            i += 1;
+            xs[i - 1]
+        })
+    }
+
+    fn from_missing() throws (YamlError) -> [T; N] {
+        throw YamlError::new("missing");
+    }
+}
+
+fn entries_of<T>(v: Value) throws (YamlError) -> Mapping {
+    match v {
+        Value::Map(m) => m,
+        _ => throw mismatch::<T>(v),
+    }
+}
+
+/// Keys are values: a string key, an integer key, and so on.
+impl<K: ToYaml + Hash, V: ToYaml> ToYaml for Dict<K, V> {
+    fn to_yaml(self) -> Value {
+        let out = Mapping::new();
+        for (k, v) in self { _ = out.insert(k.to_yaml(), v.to_yaml()); }
+        Value::Map(out)
+    }
+}
+
+impl<K: FromYaml + Hash, V: FromYaml> FromYaml for Dict<K, V> {
+    fn from_yaml(v: Value) throws (YamlError) -> Dict<K, V> {
+        let out: Dict<K, V> = Dict::new();
+        for (k, x) in (try entries_of::<Dict<K, V>>(v)).entries() {
+            let at = match k {
+                Value::Str(s) => seg(s),
+                _ => "." + pkg::write::quoted(pkg::write::flow_text(k)),
+            };
+            let key = try K::from_yaml(k) catch e { throw e.within(at).at_key(); };
+            out.insert(key, try from_value_at::<V>(x, at));
+        }
+        out
+    }
+}
+
+fn tuple_of<T>(v: Value, n: usize) throws (YamlError) -> List<Value> {
+    let xs = try items_of::<T>(v);
+    if xs.len() != n { throw YamlError::new(f"expected {n} items, found {xs.len()}"); }
+    xs
+}
+
+// Tuples as arrays, up to 6 elements.
+impl<A: ToYaml> ToYaml for (A,) {
+    fn to_yaml(self) -> Value { Value::Seq([self.0.to_yaml()]) }
+}
+impl<A: FromYaml> FromYaml for (A,) {
+    fn from_yaml(v: Value) throws (YamlError) -> (A,) {
+        let xs = try tuple_of::<(A,)>(v, 1);
+        (try from_value_at::<A>(xs[0], "[0]"),)
+    }
+}
+impl<A: ToYaml, B: ToYaml> ToYaml for (A, B) {
+    fn to_yaml(self) -> Value { Value::Seq([self.0.to_yaml(), self.1.to_yaml()]) }
+}
+impl<A: FromYaml, B: FromYaml> FromYaml for (A, B) {
+    fn from_yaml(v: Value) throws (YamlError) -> (A, B) {
+        let xs = try tuple_of::<(A, B)>(v, 2);
+        (try from_value_at::<A>(xs[0], "[0]"), try from_value_at::<B>(xs[1], "[1]"))
+    }
+}
+impl<A: ToYaml, B: ToYaml, C: ToYaml> ToYaml for (A, B, C) {
+    fn to_yaml(self) -> Value { Value::Seq([self.0.to_yaml(), self.1.to_yaml(), self.2.to_yaml()]) }
+}
+impl<A: FromYaml, B: FromYaml, C: FromYaml> FromYaml for (A, B, C) {
+    fn from_yaml(v: Value) throws (YamlError) -> (A, B, C) {
+        let xs = try tuple_of::<(A, B, C)>(v, 3);
+        (try from_value_at::<A>(xs[0], "[0]"), try from_value_at::<B>(xs[1], "[1]"), try from_value_at::<C>(xs[2], "[2]"))
+    }
+}
+impl<A: ToYaml, B: ToYaml, C: ToYaml, D: ToYaml> ToYaml for (A, B, C, D) {
+    fn to_yaml(self) -> Value { Value::Seq([self.0.to_yaml(), self.1.to_yaml(), self.2.to_yaml(), self.3.to_yaml()]) }
+}
+impl<A: FromYaml, B: FromYaml, C: FromYaml, D: FromYaml> FromYaml for (A, B, C, D) {
+    fn from_yaml(v: Value) throws (YamlError) -> (A, B, C, D) {
+        let xs = try tuple_of::<(A, B, C, D)>(v, 4);
+        (try from_value_at::<A>(xs[0], "[0]"), try from_value_at::<B>(xs[1], "[1]"), try from_value_at::<C>(xs[2], "[2]"), try from_value_at::<D>(xs[3], "[3]"))
+    }
+}
+impl<A: ToYaml, B: ToYaml, C: ToYaml, D: ToYaml, E: ToYaml> ToYaml for (A, B, C, D, E) {
+    fn to_yaml(self) -> Value { Value::Seq([self.0.to_yaml(), self.1.to_yaml(), self.2.to_yaml(), self.3.to_yaml(), self.4.to_yaml()]) }
+}
+impl<A: FromYaml, B: FromYaml, C: FromYaml, D: FromYaml, E: FromYaml> FromYaml for (A, B, C, D, E) {
+    fn from_yaml(v: Value) throws (YamlError) -> (A, B, C, D, E) {
+        let xs = try tuple_of::<(A, B, C, D, E)>(v, 5);
+        (try from_value_at::<A>(xs[0], "[0]"), try from_value_at::<B>(xs[1], "[1]"), try from_value_at::<C>(xs[2], "[2]"), try from_value_at::<D>(xs[3], "[3]"), try from_value_at::<E>(xs[4], "[4]"))
+    }
+}
+impl<A: ToYaml, B: ToYaml, C: ToYaml, D: ToYaml, E: ToYaml, F: ToYaml> ToYaml for (A, B, C, D, E, F) {
+    fn to_yaml(self) -> Value { Value::Seq([self.0.to_yaml(), self.1.to_yaml(), self.2.to_yaml(), self.3.to_yaml(), self.4.to_yaml(), self.5.to_yaml()]) }
+}
+impl<A: FromYaml, B: FromYaml, C: FromYaml, D: FromYaml, E: FromYaml, F: FromYaml> FromYaml for (A, B, C, D, E, F) {
+    fn from_yaml(v: Value) throws (YamlError) -> (A, B, C, D, E, F) {
+        let xs = try tuple_of::<(A, B, C, D, E, F)>(v, 6);
+        (try from_value_at::<A>(xs[0], "[0]"), try from_value_at::<B>(xs[1], "[1]"), try from_value_at::<C>(xs[2], "[2]"), try from_value_at::<D>(xs[3], "[3]"), try from_value_at::<E>(xs[4], "[4]"), try from_value_at::<F>(xs[5], "[5]"))
+    }
+}

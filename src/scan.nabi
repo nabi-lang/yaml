@@ -1,0 +1,1013 @@
+// The scanner: YAML text to tokens. Indentation becomes explicit
+// BLOCK_*_START / BLOCK_END tokens and a `:` after a one-line key turns
+// the key's first token into KEY (the "simple key" rule), so the parser
+// above it reads a context-free token stream. Works on bytes: every
+// indicator is ASCII, and other bytes are scalar content.
+
+use pkg::YamlError;
+
+pub const STREAM_END: i32 = 1;
+pub const VERSION: i32 = 2;
+pub const TAG_DIRECTIVE: i32 = 3;
+pub const DOC_START: i32 = 4;
+pub const DOC_END: i32 = 5;
+pub const BLOCK_SEQ: i32 = 6;
+pub const BLOCK_MAP: i32 = 7;
+pub const BLOCK_END: i32 = 8;
+pub const FLOW_SEQ: i32 = 9;
+pub const FLOW_SEQ_END: i32 = 10;
+pub const FLOW_MAP: i32 = 11;
+pub const FLOW_MAP_END: i32 = 12;
+pub const ENTRY: i32 = 13;
+pub const FLOW_ENTRY: i32 = 14;
+pub const KEY: i32 = 15;
+pub const VALUE: i32 = 16;
+pub const ALIAS: i32 = 17;
+pub const ANCHOR: i32 = 18;
+pub const TAG: i32 = 19;
+pub const SCALAR: i32 = 20;
+
+/// Scalar styles.
+pub const PLAIN: u8 = 0u8;
+pub const SINGLE: u8 = 1u8;
+pub const DOUBLE: u8 = 2u8;
+pub const LITERAL: u8 = 3u8;
+pub const FOLDED: u8 = 4u8;
+
+/// A simple key may be at most this many bytes long.
+const KEY_MAX: usize = 1024;
+
+pub struct Token {
+    pub kind: i32;
+    /// Scalar text, anchor / alias name, tag handle, directive version.
+    pub text: str;
+    /// Tag suffix, `%TAG` prefix.
+    pub extra: str;
+    pub style: u8;
+    /// Byte offset, 0-based line and column (code points) of its start.
+    pub at: usize;
+    pub line: u32;
+    pub col: u32;
+}
+
+/// Where a key that may turn out to be simple starts.
+struct SimpleKey {
+    token: usize;
+    /// A tab stands before it.
+    tab: bool;
+    required: bool;
+    at: usize;
+    line: u32;
+    col: u32;
+}
+
+pub struct Scanner {
+    pub(pkg) s: str;
+    i: usize;
+    line: u32;
+    col: u32;
+    done: bool;
+    flow: usize;
+    /// Tokens scanned but not taken: `queue[head..]`.
+    queue: List<Token>;
+    head: usize;
+    taken: usize;
+    indent: i64;
+    indents: List<i64>;
+    allow_key: bool;
+    /// The possible simple key of each flow level (`none`: none).
+    keys: List<SimpleKey | none>;
+    /// Whether each open flow collection is a mapping.
+    flow_maps: List<bool>;
+    /// The last token was a JSON-like node in flow context.
+    json_last: bool;
+    /// The token about to be read starts its line, after `lead` spaces.
+    first: bool;
+    lead: i64;
+    /// A tab stands right before the token about to be read.
+    tab_sep: bool;
+}
+
+pub fn fail(s: str, at: usize, msg: str) -> YamlError {
+    let line = 1u32;
+    let col = 1u32;
+    let end = at.min(s.len());
+    let j = 0usize;
+    while j < end {
+        let b = s.byte(j);
+        if b == 0x0Au8 || (b == 0x0Du8 && (j + 1 >= s.len() || s.byte(j + 1) != 0x0Au8)) {
+            line += 1u32;
+            col = 1u32;
+        } else if (b & 0xC0u8) != 0x80u8 && b != 0x0Du8 {
+            col += 1u32;
+        }
+        j += 1;
+    }
+    let e = YamlError::new(msg);
+    e.line = line;
+    e.col = col;
+    e
+}
+
+fn blank(b: u8) -> bool { b == 0x20u8 || b == 0x09u8 }
+
+fn brk(b: u8) -> bool { b == 0x0Au8 || b == 0x0Du8 }
+
+/// A space, tab, line break or the end (0).
+fn blankz(b: u8) -> bool { b == 0u8 || blank(b) || brk(b) }
+
+fn flow_ind(b: u8) -> bool { b == 0x2Cu8 || b == 0x5Bu8 || b == 0x5Du8 || b == 0x7Bu8 || b == 0x7Du8 }
+
+fn word(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8) || (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8) || b == 0x2Du8
+}
+
+fn hexval(b: u8) -> u32 | none {
+    if b >= 0x30u8 && b <= 0x39u8 { return (b - 0x30u8) as u32; }
+    if b >= 0x61u8 && b <= 0x66u8 { return (b - 0x61u8 + 10u8) as u32; }
+    if b >= 0x41u8 && b <= 0x46u8 { return (b - 0x41u8 + 10u8) as u32; }
+    none
+}
+
+/// A URI character (ns-uri-char) other than `%`.
+fn uri(b: u8) -> bool {
+    if word(b) || b >= 0x80u8 { return true; }
+    let c = b as u32;
+    // # ; / ? : @ & = + $ , _ . ! ~ * ' ( ) [ ]
+    c == 0x23 || c == 0x3B || c == 0x2F || c == 0x3F || c == 0x3A || c == 0x40 || c == 0x26 || c == 0x3D
+        || c == 0x2B || c == 0x24 || c == 0x2C || c == 0x5F || c == 0x2E || c == 0x21 || c == 0x7E
+        || c == 0x2A || c == 0x27 || c == 0x28 || c == 0x29 || c == 0x5B || c == 0x5D
+}
+
+/// `b` as text for messages.
+fn shown(b: u8) -> str {
+    if b == 0u8 { return "the end of the input"; }
+    if b == 0x09u8 { return "a tab"; }
+    if brk(b) { return "a line break"; }
+    if b == 0x20u8 { return "a space"; }
+    f"`{b as char}`"
+}
+
+pub fn scanner(s: str) throws (YamlError) -> Scanner {
+    // YAML is printable text: tab and line breaks are the only C0
+    // controls it allows, and DEL is out too.
+    let j = 0usize;
+    let n = s.len();
+    while j < n {
+        let b = s.byte(j);
+        if (b < 0x20u8 && b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8) || b == 0x7Fu8 {
+            let n = b as u32;
+            throw fail(s, j, f"control character U+{n:04X} is not allowed in YAML; write it as an escape (`\\x{n:02x}`) in a double-quoted string");
+        }
+        j += 1;
+    }
+    let sc = Scanner {
+        s: s, i: 0, line: 0u32, col: 0u32, done: false, flow: 0, queue: List::new(), head: 0, taken: 0,
+        indent: -1, indents: List::new(), allow_key: true, keys: [none],
+        flow_maps: List::new(), json_last: false, first: true, lead: 0i64, tab_sep: false,
+    };
+    if s.starts_with("\u{feff}") { sc.i = 3; }
+    sc
+}
+
+impl Scanner {
+    fn peek(self) -> u8 { if self.i < self.s.len() { self.s.byte(self.i) } else { 0u8 } }
+
+    fn at(self, k: usize) -> u8 { if self.i + k < self.s.len() { self.s.byte(self.i + k) } else { 0u8 } }
+
+    fn err(self, msg: str) -> YamlError { fail(self.s, self.i, msg) }
+
+    fn column(self) -> i64 { self.col as i64 }
+
+    fn forward(ref self, n: usize) {
+        let k = 0usize;
+        while k < n && self.i < self.s.len() {
+            let b = self.s.byte(self.i);
+            self.i += 1;
+            if b == 0x0Au8 {
+                self.line += 1u32;
+                self.col = 0u32;
+            } else if b == 0x0Du8 {
+                if self.peek() != 0x0Au8 {
+                    self.line += 1u32;
+                    self.col = 0u32;
+                }
+            } else if (b & 0xC0u8) != 0x80u8 {
+                self.col += 1u32;
+            }
+            k += 1;
+        }
+    }
+
+    /// A line break, if there is one: `\r\n`, `\r` or `\n`.
+    fn line_break(ref self) -> bool {
+        let b = self.peek();
+        if b == 0x0Du8 && self.at(1) == 0x0Au8 {
+            self.forward(2);
+            return true;
+        }
+        if brk(b) {
+            self.forward(1);
+            return true;
+        }
+        false
+    }
+
+    fn token(self, kind: i32, at: usize, line: u32, col: u32) -> Token {
+        Token { kind: kind, text: "", extra: "", style: PLAIN, at: at, line: line, col: col }
+    }
+
+    fn here(self, kind: i32) -> Token { self.token(kind, self.i, self.line, self.col) }
+
+    /// The next token without taking it.
+    pub fn peek_token(ref self) throws (YamlError) -> Token {
+        while self.need_more() { try self.fetch(); }
+        self.queue[self.head]
+    }
+
+    pub fn next_token(ref self) throws (YamlError) -> Token {
+        let t = try self.peek_token();
+        self.head += 1;
+        self.taken += 1;
+        if self.head > 64 && self.head * 2 > self.queue.len() {
+            _ = self.queue.drain(0..self.head);
+            self.head = 0;
+        }
+        t
+    }
+
+    fn need_more(ref self) -> bool {
+        if self.head < self.queue.len() {
+            if self.done { return false; }
+            // A queued token may still become a key's: wait for its `:`.
+            for k in self.keys {
+                if let sk: SimpleKey = k {
+                    if sk.token == self.taken { return true; }
+                }
+            }
+            return false;
+        }
+        !self.done
+    }
+
+    fn push(self, t: Token) { self.queue.push(t); }
+
+    fn fetch(ref self) throws (YamlError) {
+        self.first = false;
+        try self.to_next_token();
+        try self.stale_keys();
+        let c = self.column();
+        self.unwind(c);
+        let b = self.peek();
+        let after_json = self.json_last;
+        self.json_last = false;
+        if self.flow > 0 && self.first && self.indent >= 0i64 && self.lead <= self.indent && self.i < self.s.len() {
+            throw self.err("a line inside a flow collection must be indented more than the block it is in; indent it with spaces");
+        }
+        if self.i >= self.s.len() { return try self.fetch_end(); }
+        if self.col == 0u32 && b == 0x25u8 { return try self.fetch_directive(); }
+        if self.col == 0u32 && self.doc_marker("---") { return try self.fetch_doc(DOC_START); }
+        if self.col == 0u32 && self.doc_marker("...") { return try self.fetch_doc(DOC_END); }
+        if b == 0x5Bu8 { return try self.fetch_flow_open(FLOW_SEQ); }
+        if b == 0x7Bu8 { return try self.fetch_flow_open(FLOW_MAP); }
+        if b == 0x5Du8 { return try self.fetch_flow_close(FLOW_SEQ_END); }
+        if b == 0x7Du8 { return try self.fetch_flow_close(FLOW_MAP_END); }
+        if b == 0x2Cu8 { return try self.fetch_flow_entry(); }
+        if b == 0x2Du8 && blankz(self.at(1)) { return try self.fetch_entry(); }
+        if b == 0x3Fu8 && (blankz(self.at(1)) || (self.flow > 0 && flow_ind(self.at(1)))) { return try self.fetch_key(); }
+        if b == 0x3Au8 && (blankz(self.at(1)) || (self.flow > 0 && (flow_ind(self.at(1)) || after_json))) {
+            return try self.fetch_value();
+        }
+        if b == 0x2Au8 { return try self.fetch_anchor(ALIAS); }
+        if b == 0x26u8 { return try self.fetch_anchor(ANCHOR); }
+        if b == 0x21u8 { return try self.fetch_tag(); }
+        if (b == 0x7Cu8 || b == 0x3Eu8) && self.flow == 0 { return try self.fetch_block_scalar(b == 0x3Eu8); }
+        if b == 0x27u8 || b == 0x22u8 { return try self.fetch_quoted(b == 0x22u8); }
+        if self.plain_start() { return try self.fetch_plain(); }
+        if b == 0x09u8 {
+            throw self.err("a tab cannot indent YAML; indent with spaces");
+        }
+        if b == 0x40u8 || b == 0x60u8 {
+            throw self.err(f"{shown(b)} is reserved and cannot start a plain scalar; quote the value");
+        }
+        if b == 0x25u8 {
+            throw self.err("a `%` directive must start a line; quote a value that starts with `%`");
+        }
+        throw self.err(f"{shown(b)} cannot start a value here; quote the value if it is text");
+    }
+
+    /// `---` / `...` at the start of a line, followed by a space or the
+    /// end of the line.
+    fn doc_marker(self, m: str) -> bool { self.s[self.i:].starts_with(m) && blankz(self.at(3)) }
+
+    fn plain_start(self) -> bool {
+        let b = self.peek();
+        if blankz(b) { return false; }
+        // - ? : , [ ] { } # & * ! | > ' " % @ `
+        let c = b as u32;
+        let ind = c == 0x2D || c == 0x3F || c == 0x3A || flow_ind(b) || c == 0x23 || c == 0x26 || c == 0x2A
+            || c == 0x21 || c == 0x7C || c == 0x3E || c == 0x27 || c == 0x22 || c == 0x25 || c == 0x40 || c == 0x60;
+        if !ind { return true; }
+        let n = self.at(1);
+        (c == 0x2D || c == 0x3F || c == 0x3A) && !blankz(n) && !(self.flow > 0 && flow_ind(n))
+    }
+
+    /// Skip spaces, comments and line breaks up to the next token.
+    fn to_next_token(ref self) throws (YamlError) {
+        loop {
+            // Tabs separate tokens but never indent: `lead` counts only
+            // the spaces a line starts with, and `tab_sep` marks a token
+            // a tab stands before, which may not open a block collection.
+            let start = self.col == 0u32;
+            let sp = 0i64;
+            self.tab_sep = false;
+            while blank(self.peek()) {
+                if self.peek() == 0x09u8 { self.tab_sep = true; } else if !self.tab_sep { sp += 1i64; }
+                self.forward(1);
+            }
+            if start {
+                self.first = true;
+                self.lead = sp;
+            }
+            if self.peek() == 0x23u8 {
+                if self.i > 0 && !blankz(self.s.byte(self.i - 1)) {
+                    throw self.err("a comment needs a space before its `#`");
+                }
+                while !brk(self.peek()) && self.peek() != 0u8 { self.forward(1); }
+            }
+            if self.line_break() {
+                if self.flow == 0 { self.allow_key = true; }
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Forget possible keys that can no longer be keys: on an earlier
+    /// line, or too long.
+    fn stale_keys(ref self) throws (YamlError) {
+        let lv = 0usize;
+        while lv < self.keys.len() {
+            if let k: SimpleKey = self.keys[lv] {
+                // a key of a flow mapping may reach its `:` on a later line
+                let in_map = lv > 0 && self.flow_maps[lv - 1];
+                if (!in_map && k.line != self.line) || self.i - k.at > KEY_MAX {
+                    if k.required {
+                        throw fail(self.s, k.at, "expected `:` after this key on the same line; a mapping key and its `:` must share a line");
+                    }
+                    self.keys[lv] = none;
+                }
+            }
+            lv += 1;
+        }
+    }
+
+    fn save_key(ref self) throws (YamlError) {
+        let required = self.flow == 0 && self.indent == self.col as i64;
+        if self.allow_key {
+            try self.remove_key();
+            self.keys[self.flow] = SimpleKey {
+                token: self.taken + self.queue.len() - self.head, tab: self.tab_sep, required: required, at: self.i, line: self.line, col: self.col,
+            };
+        }
+    }
+
+    fn remove_key(ref self) throws (YamlError) {
+        if let k: SimpleKey = self.keys[self.flow] {
+            if k.required {
+                throw fail(self.s, k.at, "expected `:` after this key; a mapping key and its `:` must share a line");
+            }
+        }
+        self.keys[self.flow] = none;
+    }
+
+    fn unwind(ref self, col: i64) {
+        if self.flow > 0 { return; }
+        while self.indent > col {
+            self.push(self.here(BLOCK_END));
+            self.indent = self.indents.pop() ?? -1;
+        }
+    }
+
+    fn indent_here(ref self) -> bool {
+        let c = self.col as i64;
+        self.add_indent(c)
+    }
+
+    fn add_indent(ref self, col: i64) -> bool {
+        if self.indent < col {
+            self.indents.push(self.indent);
+            self.indent = col;
+            return true;
+        }
+        false
+    }
+
+    fn fetch_end(ref self) throws (YamlError) {
+        if self.flow > 0 {
+            throw self.err("the input ends inside a flow collection; close it with `]` or `}`");
+        }
+        self.unwind(-1);
+        try self.remove_key();
+        self.allow_key = false;
+        self.push(self.here(STREAM_END));
+        self.done = true;
+    }
+
+    fn fetch_doc(ref self, kind: i32) throws (YamlError) {
+        self.unwind(-1);
+        try self.remove_key();
+        self.allow_key = false;
+        let t = self.here(kind);
+        self.forward(3);
+        if kind == DOC_END {
+            // only a comment may follow `...` on its line
+            while blank(self.peek()) { self.forward(1); }
+            let b = self.peek();
+            if b != 0u8 && !brk(b) && b != 0x23u8 {
+                throw self.err("nothing but a comment may follow `...` on its line; start the next document on a new line");
+            }
+        }
+        self.push(t);
+    }
+
+    fn fetch_flow_open(ref self, kind: i32) throws (YamlError) {
+        try self.save_key();
+        self.flow += 1;
+        self.keys.push(none);
+        self.flow_maps.push(kind == FLOW_MAP);
+        self.allow_key = true;
+        let t = self.here(kind);
+        self.forward(1);
+        self.push(t);
+    }
+
+    fn fetch_flow_close(ref self, kind: i32) throws (YamlError) {
+        if self.flow == 0 {
+            throw self.err(f"{shown(self.peek())} closes nothing; remove it or quote the value");
+        }
+        try self.remove_key();
+        _ = self.keys.pop();
+        _ = self.flow_maps.pop();
+        self.flow -= 1;
+        self.allow_key = false;
+        let t = self.here(kind);
+        self.forward(1);
+        self.json_last = self.flow > 0;
+        self.push(t);
+    }
+
+    fn fetch_flow_entry(ref self) throws (YamlError) {
+        if self.flow == 0 {
+            throw self.err("`,` separates items only inside `[ ]` or `{ }`; quote the value if the comma is text");
+        }
+        self.allow_key = true;
+        try self.remove_key();
+        let t = self.here(FLOW_ENTRY);
+        self.forward(1);
+        self.push(t);
+    }
+
+    fn fetch_entry(ref self) throws (YamlError) {
+        if self.flow == 0 {
+            if !self.allow_key {
+                throw self.err("a `- ` sequence entry cannot start here; put it on its own line");
+            }
+            if self.indent_here() {
+                if self.tab_sep { throw self.err("a tab cannot indent a block sequence; indent with spaces"); }
+                self.push(self.here(BLOCK_SEQ));
+            }
+        }
+        self.allow_key = true;
+        try self.remove_key();
+        let t = self.here(ENTRY);
+        self.forward(1);
+        self.push(t);
+    }
+
+    fn fetch_key(ref self) throws (YamlError) {
+        if self.flow == 0 {
+            if !self.allow_key {
+                throw self.err("a `? ` key cannot start here; put it on its own line");
+            }
+            if self.indent_here() {
+                if self.tab_sep { throw self.err("a tab cannot indent a block mapping; indent with spaces"); }
+                self.push(self.here(BLOCK_MAP));
+            }
+        }
+        self.allow_key = self.flow == 0;
+        try self.remove_key();
+        let t = self.here(KEY);
+        self.forward(1);
+        self.push(t);
+    }
+
+    fn fetch_value(ref self) throws (YamlError) {
+        if let k: SimpleKey = self.keys[self.flow] {
+            self.keys[self.flow] = none;
+            let pos = self.head + k.token - self.taken;
+            self.queue.insert(pos, self.token(KEY, k.at, k.line, k.col));
+            if self.flow == 0 && self.add_indent(k.col as i64) {
+                if k.tab { throw fail(self.s, k.at, "a tab cannot indent a block mapping; indent with spaces"); }
+                self.queue.insert(pos, self.token(BLOCK_MAP, k.at, k.line, k.col));
+            }
+            self.allow_key = false;
+        } else {
+            if self.flow == 0 {
+                if !self.allow_key {
+                    throw self.err("a `: ` mapping value is not allowed here; quote the value if it holds `: `, or start the key on its own line");
+                }
+                if self.indent_here() {
+                    if self.tab_sep { throw self.err("a tab cannot indent a block mapping; indent with spaces"); }
+                    self.push(self.here(BLOCK_MAP));
+                }
+            }
+            self.allow_key = self.flow == 0;
+            try self.remove_key();
+        }
+        let t = self.here(VALUE);
+        self.forward(1);
+        self.push(t);
+    }
+
+    fn fetch_anchor(ref self, kind: i32) throws (YamlError) {
+        try self.save_key();
+        self.allow_key = false;
+        let t = self.here(kind);
+        self.forward(1);
+        let start = self.i;
+        while !blankz(self.peek()) && !flow_ind(self.peek()) { self.forward(1); }
+        if self.i == start {
+            let what = if kind == ALIAS { "an alias `*`" } else { "an anchor `&`" };
+            let sigil = if kind == ALIAS { "*" } else { "&" };
+            throw self.err(f"{what} needs a name, as in `{sigil}name`");
+        }
+        t.text = self.s[start:self.i];
+        self.push(t);
+    }
+
+    fn fetch_tag(ref self) throws (YamlError) {
+        try self.save_key();
+        self.allow_key = false;
+        let t = self.here(TAG);
+        let n = self.at(1);
+        if n == 0x3Cu8 {
+            // !<verbatim>
+            self.forward(2);
+            t.text = "";
+            t.style = 0x3Cu8;
+            t.extra = try self.tag_uri(true);
+            if self.peek() != 0x3Eu8 { throw self.err("a verbatim tag `!<..>` needs its closing `>`"); }
+            self.forward(1);
+        } else if blankz(n) || (self.flow > 0 && flow_ind(n)) {
+            // the non-specific tag `!`
+            self.forward(1);
+            t.text = "!";
+            t.extra = "";
+        } else {
+            // !suffix, !!suffix or !handle!suffix
+            let k = 1usize;
+            let handle = false;
+            while word(self.at(k)) { k += 1; }
+            if self.at(k) == 0x21u8 { handle = true; }
+            if handle {
+                t.text = self.s[self.i:self.i + k + 1];
+                self.forward(k + 1);
+            } else {
+                t.text = "!";
+                self.forward(1);
+            }
+            t.extra = try self.tag_uri(false);
+            if t.extra.is_empty() && t.text != "!" {
+                throw self.err(f"tag `{t.text}` needs a suffix, as in `{t.text}str`");
+            }
+        }
+        let b = self.peek();
+        if !blankz(b) && !(self.flow > 0 && flow_ind(b)) {
+            throw self.err(f"expected a space after the tag, found {shown(b)}");
+        }
+        self.push(t);
+    }
+
+    /// Tag characters, `%XX` escapes decoded. `verbatim`: any URI
+    /// character; else not `!` nor flow indicators.
+    fn tag_uri(ref self, verbatim: bool) throws (YamlError) -> str {
+        let out: List<u8> = List::new();
+        loop {
+            let b = self.peek();
+            if b == 0x25u8 {
+                let h = hexval(self.at(1));
+                let l = hexval(self.at(2));
+                if h is none || l is none {
+                    throw self.err("`%` in a tag starts an escape of two hex digits, as in `%21`");
+                }
+                out.push(((h ?? 0u32) * 16u32 + (l ?? 0u32)) as u8);
+                self.forward(3);
+                continue;
+            }
+            if !uri(b) { break; }
+            if !verbatim && (b == 0x21u8 || flow_ind(b)) { break; }
+            if verbatim && b == 0x3Eu8 { break; }
+            out.push(b);
+            self.forward(1);
+        }
+        try str::from_utf8(out) catch _ { throw self.err("a tag's `%` escapes must spell UTF-8"); }
+    }
+
+    fn fetch_directive(ref self) throws (YamlError) {
+        self.unwind(-1);
+        try self.remove_key();
+        self.allow_key = false;
+        let t = self.here(0);
+        self.forward(1);
+        let start = self.i;
+        while !blankz(self.peek()) { self.forward(1); }
+        let name = self.s[start:self.i];
+        if name == "YAML" {
+            t.kind = VERSION;
+            try self.dir_space();
+            let vs = self.i;
+            while !blankz(self.peek()) { self.forward(1); }
+            t.text = self.s[vs:self.i];
+        } else if name == "TAG" {
+            t.kind = TAG_DIRECTIVE;
+            try self.dir_space();
+            let hs = self.i;
+            while !blankz(self.peek()) { self.forward(1); }
+            t.text = self.s[hs:self.i];
+            try self.dir_space();
+            let ps = self.i;
+            while !blankz(self.peek()) { self.forward(1); }
+            t.extra = self.s[ps:self.i];
+        } else {
+            // a reserved directive: ignored
+            while !brk(self.peek()) && self.peek() != 0u8 {
+                if self.peek() == 0x23u8 && blank(self.s.byte(self.i - 1)) { break; }
+                self.forward(1);
+            }
+            t.kind = 0;
+        }
+        while blank(self.peek()) { self.forward(1); }
+        let b = self.peek();
+        if b == 0x23u8 {
+            if !blank(self.s.byte(self.i - 1)) { throw self.err("a comment needs a space before its `#`"); }
+            while !brk(self.peek()) && self.peek() != 0u8 { self.forward(1); }
+        } else if !brk(b) && b != 0u8 {
+            throw self.err(f"unexpected {shown(b)} after the directive; a directive takes one line");
+        }
+        if t.kind != 0 { self.push(t); }
+    }
+
+    fn dir_space(ref self) throws (YamlError) {
+        if !blank(self.peek()) { throw self.err(f"expected a space in the directive, found {shown(self.peek())}"); }
+        while blank(self.peek()) { self.forward(1); }
+        if blankz(self.peek()) { throw self.err("the directive is missing its value"); }
+    }
+
+    fn fetch_quoted(ref self, double: bool) throws (YamlError) {
+        try self.save_key();
+        self.allow_key = false;
+        let t = self.here(SCALAR);
+        t.style = if double { DOUBLE } else { SINGLE };
+        t.text = try self.quoted(double);
+        self.json_last = self.flow > 0;
+        self.push(t);
+    }
+
+    fn quoted(ref self, double: bool) throws (YamlError) -> str {
+        let start = self.i;
+        let q = self.peek();
+        self.forward(1);
+        let out = StrBuf::new();
+        let kind = if double { "double" } else { "single" };
+        let close = if double { "`\"`" } else { "`'`" };
+        loop {
+            // non-space characters
+            loop {
+                let b = self.peek();
+                if b == 0u8 {
+                    throw fail(self.s, start, f"this {kind}-quoted scalar is never closed; add the closing {close}");
+                }
+                if !double && b == 0x27u8 && self.at(1) == 0x27u8 {
+                    out.push('\'');
+                    self.forward(2);
+                } else if b == q {
+                    self.forward(1);
+                    return out.to_str();
+                } else if double && b == 0x5Cu8 && brk(self.at(1)) {
+                    // an escaped line break: joined with nothing
+                    self.forward(1);
+                    try self.quoted_breaks(start, out, true);
+                } else if double && b == 0x5Cu8 {
+                    try self.escape(out);
+                } else if blank(b) || brk(b) {
+                    break;
+                } else {
+                    let s0 = self.i;
+                    loop {
+                        let c = self.peek();
+                        if c == 0u8 || blank(c) || brk(c) || c == q || (double && c == 0x5Cu8) { break; }
+                        self.forward(1);
+                    }
+                    out.push_str(self.s[s0:self.i]);
+                }
+            }
+            // spaces and line breaks
+            let ws = self.i;
+            while blank(self.peek()) { self.forward(1); }
+            let white = self.s[ws:self.i];
+            if brk(self.peek()) {
+                try self.quoted_breaks(start, out, false);
+            } else {
+                out.push_str(white);
+            }
+        }
+    }
+
+    /// Line breaks inside a quoted scalar: one folds to a space, more
+    /// keep all but the first; `escaped` (after `\`) folds to nothing.
+    fn quoted_breaks(ref self, start: usize, out: StrBuf, escaped: bool) throws (YamlError) {
+        let n = 0usize;
+        while brk(self.peek()) {
+            _ = self.line_break();
+            n += 1;
+            if self.col == 0u32 && (self.doc_marker("---") || self.doc_marker("...")) {
+                throw fail(self.s, start, "a document marker ends the document inside this quoted scalar; close the quote first");
+            }
+            let sp = 0i64;
+            while self.peek() == 0x20u8 {
+                self.forward(1);
+                sp += 1i64;
+            }
+            while blank(self.peek()) { self.forward(1); }
+            if sp <= self.indent && !brk(self.peek()) && self.peek() != 0u8 {
+                throw self.err("a quoted scalar's continuation line must be indented more than its parent; indent it with spaces");
+            }
+        }
+        if escaped {
+            for _ in 1..n { out.push('\n'); }
+        } else if n == 1 {
+            out.push(' ');
+        } else {
+            for _ in 1..n { out.push('\n'); }
+        }
+    }
+
+    fn escape(ref self, out: StrBuf) throws (YamlError) {
+        let c = self.at(1);
+        let simple = match c {
+            0x30u8 => '\u{0}',
+            0x61u8 => '\u{7}',
+            0x62u8 => '\u{8}',
+            0x74u8 => '\t',
+            0x09u8 => '\t',
+            0x6Eu8 => '\n',
+            0x76u8 => '\u{b}',
+            0x66u8 => '\u{c}',
+            0x72u8 => '\r',
+            0x65u8 => '\u{1b}',
+            0x20u8 => ' ',
+            0x22u8 => '"',
+            0x2Fu8 => '/',
+            0x5Cu8 => '\\',
+            0x4Eu8 => '\u{85}',
+            0x5Fu8 => '\u{a0}',
+            0x4Cu8 => '\u{2028}',
+            0x50u8 => '\u{2029}',
+            _ => '\u{ffff}',
+        };
+        if simple != '\u{ffff}' {
+            out.push(simple);
+            self.forward(2);
+            return;
+        }
+        let n = if c == 0x78u8 { 2usize } else if c == 0x75u8 { 4usize } else if c == 0x55u8 { 8usize } else { 0usize };
+        let cc = if c == 0u8 { "" } else { f"{c as char}" };
+        if n == 0 {
+            throw self.err(f"`\\{cc}` is not a YAML escape; write `\\\\` for a backslash");
+        }
+        let v = 0u32;
+        for k in 0..n {
+            let h = hexval(self.at(2 + k)) ?? {
+                throw self.err(f"`\\{cc}` takes {n} hex digits");
+            };
+            v = v * 16u32 + h;
+        }
+        let ch = char::from_u32(v) ?? { throw self.err(f"`\\{cc}` escape U+{v:X} is not a Unicode scalar value"); };
+        out.push(ch);
+        self.forward(2 + n);
+    }
+
+    fn fetch_plain(ref self) throws (YamlError) {
+        try self.save_key();
+        self.allow_key = false;
+        let t = self.here(SCALAR);
+        t.style = PLAIN;
+        // one run of text is the common case: a slice of the input
+        let out: StrBuf | none = none;
+        let text = "";
+        let indent = self.indent + 1;
+        let pending = "";
+        let n = self.s.len();
+        let flow = self.flow > 0;
+        loop {
+            if self.peek() == 0x23u8 { break; }
+            let s0 = self.i;
+            let j = s0;
+            while j < n {
+                let b = self.s.byte(j);
+                if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 { break; }
+                if b == 0x3Au8 {
+                    let c = if j + 1 < n { self.s.byte(j + 1) } else { 0u8 };
+                    if blankz(c) || (flow && flow_ind(c)) { break; }
+                }
+                if flow && flow_ind(b) { break; }
+                j += 1;
+            }
+            if j == s0 { break; }
+            self.advance(j - s0);
+            self.allow_key = false;
+            let run = self.s[s0:j];
+            if text.is_empty() && out is none {
+                text = run;
+            } else {
+                let o = out ?? {
+                    let fresh = StrBuf::new();
+                    fresh.push_str(text);
+                    out = fresh;
+                    fresh
+                };
+                o.push_str(pending);
+                o.push_str(run);
+            }
+            pending = "";
+            let (more, sep) = try self.plain_spaces();
+            if !more { break; }
+            pending = sep;
+            if self.peek() == 0x23u8 { break; }
+            if self.flow == 0 && (self.col as i64) < indent { break; }
+        }
+        t.text = match out {
+            o: StrBuf => o.to_str(),
+            none => text,
+        };
+        self.push(t);
+    }
+
+    /// Move `n` bytes on along a line: no line break among them.
+    fn advance(ref self, n: usize) {
+        let end = self.i + n;
+        while self.i < end {
+            if (self.s.byte(self.i) & 0xC0u8) != 0x80u8 { self.col += 1u32; }
+            self.i += 1;
+        }
+    }
+
+    /// The white space after a run of plain text: (whether the scalar
+    /// may go on, what joins its next run).
+    fn plain_spaces(ref self) throws (YamlError) -> (bool, str) {
+        let ws = self.i;
+        while blank(self.peek()) { self.forward(1); }
+        let white = self.s[ws:self.i];
+        if !brk(self.peek()) {
+            return (!white.is_empty(), white);
+        }
+        _ = self.line_break();
+        self.allow_key = true;
+        if self.doc_marker("---") || self.doc_marker("...") { return (false, ""); }
+        let breaks = 0usize;
+        let lead = 0i64;
+        loop {
+            let tab = false;
+            lead = 0i64;
+            while blank(self.peek()) {
+                if self.peek() == 0x09u8 { tab = true; } else if !tab { lead += 1i64; }
+                self.forward(1);
+            }
+            if !brk(self.peek()) { break; }
+            _ = self.line_break();
+            breaks += 1;
+            if self.doc_marker("---") || self.doc_marker("...") { return (false, ""); }
+        }
+        if self.flow > 0 && self.indent >= 0i64 && lead <= self.indent && self.peek() != 0u8 {
+            throw self.err("a line inside a flow collection must be indented more than the block it is in; indent it with spaces");
+        }
+        if self.flow > 0 && self.peek() == 0u8 { return (false, ""); }
+        if breaks == 0 { (true, " ") } else { (true, "\n".repeat(breaks)) }
+    }
+
+    fn fetch_block_scalar(ref self, folded: bool) throws (YamlError) {
+        self.allow_key = true;
+        try self.remove_key();
+        let t = self.here(SCALAR);
+        t.style = if folded { FOLDED } else { LITERAL };
+        let mark = if folded { ">" } else { "|" };
+        self.forward(1);
+        // header: chomping (`+` / `-`) and indentation (1-9), any order
+        let chomp = 0;
+        let inc = 0i64;
+        for _ in 0..2 {
+            let b = self.peek();
+            if (b == 0x2Bu8 || b == 0x2Du8) && chomp == 0 {
+                chomp = if b == 0x2Bu8 { 1 } else { -1 };
+                self.forward(1);
+            } else if b >= 0x31u8 && b <= 0x39u8 && inc == 0i64 {
+                inc = (b - 0x30u8) as i64;
+                self.forward(1);
+            } else if b == 0x30u8 {
+                throw self.err("a block scalar's indentation indicator is 1 to 9, not 0");
+            }
+        }
+        let b = self.peek();
+        if !blankz(b) {
+            let what = shown(b);
+            throw self.err(f"unexpected {what} after `{mark}`; only `+`, `-`, a digit 1-9 and a comment may follow it");
+        }
+        while blank(self.peek()) { self.forward(1); }
+        if self.peek() == 0x23u8 {
+            if !blank(self.s.byte(self.i - 1)) { throw self.err("a comment needs a space before its `#`"); }
+            while !brk(self.peek()) && self.peek() != 0u8 { self.forward(1); }
+        }
+        if !self.line_break() && self.peek() != 0u8 {
+            throw self.err("a block scalar's content starts on the line after its header");
+        }
+        let min = self.indent + 1;
+        let indent = 0i64;
+        let breaks = 0usize;
+        if inc > 0i64 {
+            indent = if self.indent < 0i64 { inc } else { self.indent + inc };
+            breaks = self.block_breaks(indent);
+        } else {
+            // the first non-empty line sets the indentation
+            let max_blank = 0i64;
+            loop {
+                while self.peek() == 0x20u8 { self.forward(1); }
+                if self.peek() == 0u8 && self.col > 0u32 {
+                    // spaces up to the end: an empty last line
+                    if (self.col as i64) > max_blank { max_blank = self.col as i64; }
+                    breaks += 1;
+                    break;
+                }
+                if !brk(self.peek()) { break; }
+                if (self.col as i64) > max_blank { max_blank = self.col as i64; }
+                _ = self.line_break();
+                breaks += 1;
+            }
+            if self.peek() == 0x09u8 && (self.col as i64) < min.max(max_blank) {
+                throw self.err("a tab cannot indent a block scalar; indent with spaces");
+            }
+            let col = self.col as i64;
+            let content = self.peek() != 0u8 && !(col == 0i64 && (self.doc_marker("---") || self.doc_marker("...")));
+            if content && col >= min && col < max_blank {
+                throw self.err("an empty line before a block scalar's first line has more spaces than that line; remove the extra spaces");
+            }
+            indent = if content && col > max_blank { col } else { max_blank };
+            if indent < min { indent = min; }
+        }
+        let out = StrBuf::new();
+        let lb = false;
+        loop {
+            if self.col as i64 != indent || self.peek() == 0u8 { break; }
+            if self.col == 0u32 && (self.doc_marker("---") || self.doc_marker("...")) { break; }
+            for _ in 0..breaks { out.push('\n'); }
+            let lead = !blank(self.peek());
+            let s0 = self.i;
+            while !brk(self.peek()) && self.peek() != 0u8 { self.forward(1); }
+            out.push_str(self.s[s0:self.i]);
+            // the end of the input ends the last line too
+            lb = self.line_break() || self.peek() == 0u8;
+            breaks = self.block_breaks(indent);
+            let more = self.col as i64 == indent && self.peek() != 0u8
+                && !(self.col == 0u32 && (self.doc_marker("---") || self.doc_marker("...")));
+            if !more { break; }
+            if folded && lb && lead && !blank(self.peek()) {
+                if breaks == 0 { out.push(' '); }
+            } else if lb {
+                out.push('\n');
+            }
+        }
+        if chomp != -1 && lb { out.push('\n'); }
+        if chomp == 1 {
+            for _ in 0..breaks { out.push('\n'); }
+        }
+        t.text = out.to_str();
+        self.push(t);
+    }
+
+    /// Empty lines up to the next line indented `indent` or less; the
+    /// count of line breaks.
+    fn block_breaks(ref self, indent: i64) -> usize {
+        let n = 0usize;
+        loop {
+            let c0 = self.col;
+            while (self.col as i64) < indent && self.peek() == 0x20u8 { self.forward(1); }
+            if self.peek() == 0u8 && self.col > c0 { return n + 1; }
+            if brk(self.peek()) {
+                _ = self.line_break();
+                n += 1;
+            } else {
+                return n;
+            }
+        }
+    }
+}

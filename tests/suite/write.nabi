@@ -1,0 +1,145 @@
+// The writer: exact output for the common shapes, the choice of plain,
+// quoted and literal strings, flow style, and round trips of random
+// values.
+
+use sup::{canon, expect, yaml};
+use pkg::{Mapping, Options, Value};
+use std::random::{Rng, Xoshiro256PlusPlus};
+
+fn num(n: i64) -> Value { Value::Int(Int::from(n)) }
+
+fn same(v: Value, want: str) {
+    let got = v.to_str();
+    expect(got == want, f"got\n{got}want\n{want}");
+    expect(yaml(got) == v, f"does not read back:\n{got}");
+}
+
+#[test]
+fn block_shapes() {
+    same(Value::Null, "null\n");
+    same(num(-3), "-3\n");
+    same(Value::Seq([]), "[]\n");
+    same(Value::Map(Mapping::new()), "{}\n");
+    same(yaml("a: 1\nb: [x, {c: d, e: [1, 2]}]\nf: {}\ng: []"),
+        "a: 1\nb:\n  - x\n  - c: d\n    e:\n      - 1\n      - 2\nf: {}\ng: []\n");
+    same(yaml("[[1, 2], [], [[3]]]"), "- - 1\n  - 2\n- []\n- - - 3\n");
+    same(yaml("? [a, b]\n: 1\n? {x: y}\n: 2\n"), "? - a\n  - b\n: 1\n? x: y\n: 2\n");
+    same(yaml("{~: a, 1: b, true: c, 2.5: d}"), "null: a\n1: b\ntrue: c\n2.5: d\n");
+    let four = yaml("a: {b: [1]}").to_str(Options { indent: 4 });
+    expect(four == "a:\n    b:\n        - 1\n", four);
+}
+
+#[test]
+fn strings() {
+    let plain = ["a", "hello world", "a:b", "a#b", "-x", "?x", ":x", "x-", "é ü", "1.2.3", "a, b"];
+    for s in plain {
+        let t = Value::Str(s).to_str();
+        expect(t == s + "\n", f"{s:?} should be plain, got {t:?}");
+    }
+    let quoted = ["", " a", "a ", "true", "Null", "12", "0x1F", "1e3", ".inf", "- a", "a: b", "a #b", "#x", "&x", "*x",
+        "!x", "|", ">", "'x'", "\"x\"", "%x", "@x", "`x", "[x", "{x", "---", "...", "x:", "a\tb", "\u{0}", "\u{85}", "\u{feff}x"];
+    for s in quoted {
+        let t = Value::Str(s).to_str();
+        expect(t.starts_with("\""), f"{s:?} should be quoted, got {t:?}");
+        expect(yaml(t) == Value::Str(s), f"{s:?} does not read back from {t:?}");
+    }
+    same(Value::Str("a\\b\"c"), "a\\b\"c\n");
+    same(Value::Str("\"x\" \\y"), "\"\\\"x\\\" \\\\y\"\n");
+    same(Value::Str("\u{7}\u{1b}\u{2028}"), "\"\\a\\e\\L\"\n");
+}
+
+#[test]
+fn literal_blocks() {
+    same(yaml("t: \"line 1\\nline 2\\n\""), "t: |\n  line 1\n  line 2\n");
+    same(yaml("t: \"a\\n\\nb\""), "t: |-\n  a\n\n  b\n");
+    same(yaml("t: \"a\\n\\n\\n\""), "t: |+\n  a\n\n\n");
+    same(yaml("- \"a\\n b\\n\""), "- |\n  a\n   b\n");
+    same(Value::Str("x\ny\n"), "|\n  x\n  y\n");
+    // what a literal cannot hold is quoted
+    same(Value::Str(" lead\nx\n"), "\" lead\\nx\\n\"\n");
+    same(Value::Str("a\n  \nb"), "\"a\\n  \\nb\"\n");
+    same(Value::Str("a\r\nb"), "\"a\\r\\nb\"\n");
+    same(Value::Str("\n"), "\"\\n\"\n");
+    // a key over several lines is explicit
+    let m = Mapping::new();
+    m.set("k\nk", num(1));
+    same(Value::Map(m), "? |-\n  k\n  k\n: 1\n");
+}
+
+#[test]
+fn floats() {
+    for (x, t) in [(1.0, "1.0"), (0.1, "0.1"), (-2.5, "-2.5"), (1e21, "1e21"), (1e-7, "1e-7"), (f64::INFINITY, ".inf"), (f64::NEG_INFINITY, "-.inf")] {
+        let got = Value::Float(x).to_str();
+        expect(got == t + "\n", f"{x}: {got}");
+        expect(yaml(got) == Value::Float(x), f"{x} reads back");
+    }
+    expect(Value::Float(f64::NAN).to_str() == ".nan\n", "nan");
+}
+
+#[test]
+fn flow_style() {
+    let v = yaml("a: [1, x, {b: null}]\n\"c d\": 'e, f'\ng: {}");
+    let o = Options { flow: true };
+    expect(v.to_str(o) == "{a: [1, x, {b: null}], c d: \"e, f\", g: {}}\n", v.to_str(o));
+    expect(v.to_flow() == "{a: [1, x, {b: null}], c d: \"e, f\", g: {}}", "to_flow");
+    let narrow = v.to_str(Options { flow: true, width: 20 });
+    expect(narrow == "{\n  a: [1, x, {b: null}],\n  c d: \"e, f\",\n  g: {}\n}\n", narrow);
+    expect(yaml(narrow) == v, "narrow reads back");
+    expect(yaml("? [a]\n: 1").to_flow() == "{? [a] : 1}", "a collection key in flow");
+    expect(yaml(yaml("? [a]\n: 1").to_flow()) == yaml("? [a]\n: 1"), "reads back");
+}
+
+#[test]
+fn documents() {
+    let docs = [num(1), yaml("a: 1"), Value::Str("x\ny\n"), Value::Seq([])];
+    let s = pkg::to_str_all(docs);
+    expect(s == "--- 1\n---\na: 1\n---\n|\n  x\n  y\n--- []\n", s);
+    expect(try! pkg::parse_all(s) == docs, "reads back");
+    expect(pkg::to_str_all([]) == "", "no documents");
+}
+
+/// A random value `depth` levels deep at most.
+fn random(r: Xoshiro256PlusPlus, depth: usize) -> Value {
+    let k = r.below(if depth == 0 { 6u64 } else { 8u64 });
+    if k == 0u64 { return Value::Null; }
+    if k == 1u64 { return Value::Bool(r.bool()); }
+    if k == 2u64 { return num((r.next_u64() >> 1) as i64 - (1i64 << 62)); }
+    if k == 3u64 {
+        let x = f64::from_bits(r.next_u64());
+        return Value::Float(if x.is_nan() { 0.5 } else { x });
+    }
+    if k == 4u64 || k == 5u64 { return Value::Str(random_str(r)); }
+    let n = r.below(5u64) as usize;
+    if k == 6u64 {
+        let xs: List<Value> = List::new();
+        for _ in 0..n { xs.push(random(r, depth - 1)); }
+        return Value::Seq(xs);
+    }
+    let m = Mapping::new();
+    for _ in 0..n {
+        let key = if r.below(5u64) == 0u64 { random(r, depth - 1) } else { Value::Str(random_str(r)) };
+        _ = m.insert(key, random(r, depth - 1));
+    }
+    Value::Map(m)
+}
+
+fn random_str(r: Xoshiro256PlusPlus) -> str {
+    let alphabet = ["a", "b", " ", "\n", ":", "#", "-", "'", "\"", "\\", "\t", "1", ".", ",", "[", "}", "é", "\u{85}", "\u{2028}", "?", "&", "*", "!", "|", ">", "%", "~", "\r", "\u{feff}", "0x", "true", "---"];
+    let n = r.below(8u64) as usize;
+    let out = StrBuf::new();
+    for _ in 0..n { out.push_str(alphabet[r.below(alphabet.len() as u64) as usize]); }
+    out.to_str()
+}
+
+#[test]
+fn random_round_trips() {
+    let r = Xoshiro256PlusPlus::seed(209u64);
+    for i in 0..3000 {
+        let v = random(r, 4);
+        for o in [Options {}, Options { flow: true, width: 30 }, Options { indent: 3 }] {
+            let text = v.to_str(o);
+            let back = try pkg::parse(text) catch e { panic(f"case {i}: {e}\n{text}"); };
+            expect(canon(back) == canon(v), f"case {i}: reads back differently\n{text}\n{canon(back)}\n{canon(v)}");
+        }
+    }
+}

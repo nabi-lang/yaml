@@ -1,0 +1,823 @@
+//! YAML 1.2 with the core schema. `parse` reads a document into a
+//! `Value`, `parse_all` every document of a stream, `to_str` writes one,
+//! and `ToYaml` / `FromYaml` (with `#[derive(Yaml)]`) map Nabi types to
+//! and from `Value`, as `json` and `toml` do.
+//!
+//! Plain scalars resolve by the core schema: `null` / `~` / empty,
+//! `true` / `false`, decimal, `0o` and `0x` integers, floats with
+//! `.inf` and `.nan`; anything else is a string, and so is every quoted
+//! or block scalar. A tag outside the core schema (`!local`,
+//! `!!binary`) is not kept: such a scalar reads as a string, such a
+//! collection as itself. Anchors and aliases are resolved: an alias is
+//! a copy of its node, so the tree shares nothing, and a document that
+//! would expand past `ReadOptions::max_nodes` nodes is an error. The
+//! YAML 1.1 merge key `<<` is an ordinary key.
+//!
+//! Decode errors carry a `path` (`.servers[1].port`); `from_str` turns
+//! it into `line:col` by reading the document again up to that path, so
+//! the happy path keeps no positions.
+
+pub mod read;
+pub mod write;
+
+mod convert;
+mod scan;
+
+pub use read::MAX_DEPTH;
+
+/// A YAML value. Integers are exact (`Int`, any size); mappings keep
+/// their keys' order, and a key may be any value.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(int),
+    Float(f64),
+    Str(str),
+    Seq(List<Value>),
+    Map(Mapping),
+}
+
+impl Value {
+    /// The value as a YAML document in block style.
+    ///
+    /// ```nabi
+    /// let v = try! yaml::parse("a: [1, 2]");
+    /// assert(v.to_str() == "a:\n  - 1\n  - 2\n");
+    /// ```
+    pub fn to_str(self, opts: Options | none = none) -> str { write::document(self, opts ?? Options {}) }
+
+    /// The value on one line in flow style.
+    ///
+    /// ```nabi
+    /// let v = try! yaml::parse("a: [1, x y]");
+    /// assert(v.to_flow() == "{a: [1, x y]}");
+    /// ```
+    pub fn to_flow(self) -> str { write::flow_text(self) }
+
+    /// What kind of value this is, for messages.
+    ///
+    /// ```nabi
+    /// assert(yaml::Value::Int(1).kind() == "integer");
+    /// ```
+    pub fn kind(self) -> str {
+        match self {
+            Value::Null => "null",
+            Value::Bool(_) => "bool",
+            Value::Int(_) => "integer",
+            Value::Float(_) => "float",
+            Value::Str(_) => "string",
+            Value::Seq(_) => "sequence",
+            Value::Map(_) => "mapping",
+        }
+    }
+
+    /// The value of string key `key` of a mapping.
+    ///
+    /// ```nabi
+    /// let v = try! yaml::parse("name: geom");
+    /// assert(v.get("name")?.as_str() == "geom");
+    /// ```
+    pub fn get(self, key: str) -> Value | none {
+        match self {
+            Value::Map(m) => m.get(key),
+            _ => none,
+        }
+    }
+
+    /// Item `i` of a sequence.
+    ///
+    /// ```nabi
+    /// let v = try! yaml::parse("[a, b]");
+    /// assert(v.at(1)?.as_str() == "b");
+    /// ```
+    pub fn at(self, i: usize) -> Value | none {
+        match self {
+            Value::Seq(xs) => xs.get(i),
+            _ => none,
+        }
+    }
+
+    /// ```nabi
+    /// assert(try! yaml::parse("~").is_null());
+    /// ```
+    pub fn is_null(self) -> bool { self == Value::Null }
+
+    /// ```nabi
+    /// assert(try! yaml::parse("true").as_bool() == true);
+    /// ```
+    pub fn as_bool(self) -> bool | none {
+        match self {
+            Value::Bool(b) => b,
+            _ => none,
+        }
+    }
+
+    /// ```nabi
+    /// assert(try! yaml::parse("0x1F").as_int() == Int::from(31));
+    /// ```
+    pub fn as_int(self) -> int | none {
+        match self {
+            Value::Int(n) => n,
+            _ => none,
+        }
+    }
+
+    /// A number as `f64` (an `Int` rounds to the nearest).
+    ///
+    /// ```nabi
+    /// assert(try! yaml::parse("2").as_f64() == 2.0);
+    /// ```
+    pub fn as_f64(self) -> f64 | none {
+        match self {
+            Value::Int(n) => n.to_f64(),
+            Value::Float(x) => x,
+            _ => none,
+        }
+    }
+
+    /// ```nabi
+    /// assert(try! yaml::parse("'007'").as_str() == "007");
+    /// ```
+    pub fn as_str(self) -> str | none {
+        match self {
+            Value::Str(s) => s,
+            _ => none,
+        }
+    }
+
+    /// ```nabi
+    /// assert((try! yaml::parse("- 1\n- 2").as_seq() ?? []).len() == 2);
+    /// ```
+    pub fn as_seq(self) -> List<Value> | none {
+        match self {
+            Value::Seq(xs) => xs,
+            _ => none,
+        }
+    }
+
+    /// ```nabi
+    /// assert((try! yaml::parse("{a: 1}").as_map() ?? yaml::Mapping::new()).len() == 1);
+    /// ```
+    pub fn as_map(self) -> Mapping | none {
+        match self {
+            Value::Map(m) => m,
+            _ => none,
+        }
+    }
+}
+
+impl Display for Value {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(write::flow_text(self)) }
+}
+
+/// A mapping: keys in insertion order, each at most once. A key may be
+/// any value; `get` looks up string keys.
+pub struct Mapping {
+    keys: List<Value>;
+    vals: List<Value>;
+    /// `ident` of each key -> its position.
+    index: Dict<str, usize>;
+}
+
+/// The identity of a key: equal keys, equal text.
+fn ident(k: Value) -> str {
+    match k {
+        Value::Str(s) => "s" + s,
+        Value::Null => "n",
+        Value::Bool(b) => if b { "t" } else { "f" },
+        Value::Int(n) => f"i{n}",
+        Value::Float(x) => if x.is_nan() { "dnan" } else if x == 0.0 { "d0" } else { f"d{x.to_bits()}" },
+        _ => "c" + write::flow_text(k),
+    }
+}
+
+impl Mapping {
+    /// ```nabi
+    /// assert(yaml::Mapping::new().is_empty());
+    /// ```
+    pub fn new() -> Mapping { Mapping { keys: List::new(), vals: List::new(), index: Dict::new() } }
+
+    /// ```nabi
+    /// assert((try! yaml::parse("{a: 1, b: 2}").as_map() ?? yaml::Mapping::new()).len() == 2);
+    /// ```
+    pub fn len(self) -> usize { self.keys.len() }
+
+    /// ```nabi
+    /// assert(yaml::Mapping::new().len() == 0);
+    /// ```
+    pub fn is_empty(self) -> bool { self.keys.is_empty() }
+
+    /// The value of string key `k`.
+    ///
+    /// ```nabi
+    /// let m = yaml::Mapping::new();
+    /// m.set("a", yaml::Value::Int(Int::from(1)));
+    /// assert(m.get("a") == yaml::Value::Int(Int::from(1)));
+    /// ```
+    pub fn get(self, k: str) -> Value | none {
+        let i = self.index.get("s" + k)?;
+        self.vals[i]
+    }
+
+    /// The value of key `k`, of any kind.
+    ///
+    /// ```nabi
+    /// let m = try! yaml::parse("1: one").as_map() ?? yaml::Mapping::new();
+    /// assert(m.get_value(yaml::Value::Int(Int::from(1)))?.as_str() == "one");
+    /// ```
+    pub fn get_value(self, k: Value) -> Value | none {
+        let i = self.index.get(ident(k))?;
+        self.vals[i]
+    }
+
+    /// ```nabi
+    /// let m = try! yaml::parse("a: 1").as_map() ?? yaml::Mapping::new();
+    /// assert(m.contains(yaml::Value::Str("a")));
+    /// ```
+    pub fn contains(self, k: Value) -> bool { self.index.contains_key(ident(k)) }
+
+    /// ```nabi
+    /// let m = try! yaml::parse("a: 1").as_map() ?? yaml::Mapping::new();
+    /// assert(m.contains_key("a") && !m.contains_key("b"));
+    /// ```
+    pub fn contains_key(self, k: str) -> bool { self.index.contains_key("s" + k) }
+
+    /// Set key `k` to `v`: a new key goes last, an existing one keeps its
+    /// place. Yields the old value.
+    ///
+    /// ```nabi
+    /// let m = yaml::Mapping::new();
+    /// _ = m.insert(yaml::Value::Bool(true), yaml::Value::Str("yes"));
+    /// assert(m.len() == 1);
+    /// ```
+    pub fn insert(self, k: Value, v: Value) -> Value | none {
+        let id = ident(k);
+        if let i: usize = self.index.get(id) {
+            let old = self.vals[i];
+            self.vals[i] = v;
+            return old;
+        }
+        self.index.insert(id, self.keys.len());
+        self.keys.push(k);
+        self.vals.push(v);
+        none
+    }
+
+    /// `insert` with a string key.
+    ///
+    /// ```nabi
+    /// let m = yaml::Mapping::new();
+    /// m.set("name", yaml::Value::Str("geom"));
+    /// assert(yaml::Value::Map(m).to_str() == "name: geom\n");
+    /// ```
+    pub fn set(self, k: str, v: Value) { _ = self.insert(Value::Str(k), v); }
+
+    /// Remove key `k`, keeping the others' order. Yields its value.
+    ///
+    /// ```nabi
+    /// let m = try! yaml::parse("{a: 1, b: 2}").as_map() ?? yaml::Mapping::new();
+    /// _ = m.remove(yaml::Value::Str("a"));
+    /// assert(m.keys() == [yaml::Value::Str("b")]);
+    /// ```
+    pub fn remove(self, k: Value) -> Value | none {
+        let i = self.index.remove(ident(k))?;
+        let old = self.vals[i];
+        _ = self.keys.remove(i);
+        _ = self.vals.remove(i);
+        for j in i..self.keys.len() { self.index.insert(ident(self.keys[j]), j); }
+        old
+    }
+
+    /// The keys in order.
+    ///
+    /// ```nabi
+    /// let m = try! yaml::parse("{b: 1, a: 2}").as_map() ?? yaml::Mapping::new();
+    /// assert(m.keys() == [yaml::Value::Str("b"), yaml::Value::Str("a")]);
+    /// ```
+    pub fn keys(self) -> List<Value> { self.keys.clone() }
+
+    /// The values in key order.
+    ///
+    /// ```nabi
+    /// let m = try! yaml::parse("{b: 1, a: 2}").as_map() ?? yaml::Mapping::new();
+    /// assert(m.values()[1] == yaml::Value::Int(Int::from(2)));
+    /// ```
+    pub fn values(self) -> List<Value> { self.vals.clone() }
+
+    /// (key, value) pairs in order.
+    ///
+    /// ```nabi
+    /// let m = try! yaml::parse("{a: 1, b: 2}").as_map() ?? yaml::Mapping::new();
+    /// for (k, v) in m.entries() { println(f"{k} = {v}"); }
+    /// ```
+    pub fn entries(self) -> List<(Value, Value)> {
+        let out: List<(Value, Value)> = List::with_capacity(self.keys.len());
+        for i in 0..self.keys.len() { out.push((self.keys[i], self.vals[i])); }
+        out
+    }
+}
+
+/// Equal when they hold the same keys with equal values, in any order.
+impl PartialEq for Mapping {
+    fn eq(self, rhs: Mapping) -> bool {
+        if self.len() != rhs.len() { return false; }
+        for i in 0..self.keys.len() {
+            let j = rhs.index.get(ident(self.keys[i])) ?? { return false; };
+            if self.vals[i] != rhs.vals[j] { return false; }
+        }
+        true
+    }
+
+    fn ne(self, rhs: Mapping) -> bool { !self.eq(rhs) }
+}
+
+/// A shallow copy: its own entries, the same values.
+impl Clone for Mapping {
+    fn clone(self) -> Mapping {
+        let m = Mapping::new();
+        for i in 0..self.keys.len() { _ = m.insert(self.keys[i], self.vals[i]); }
+        m
+    }
+}
+
+impl Debug for Mapping {
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        try f.write_str("{");
+        for i in 0..self.keys.len() {
+            if i > 0 { try f.write_str(", "); }
+            try f.write_str(f"{self.keys[i]:?}: {self.vals[i]:?}");
+        }
+        try f.write_str("}");
+    }
+}
+
+/// A read or decode error. `line` / `col` (1-based, code points) are 0
+/// when the value did not come from text; `path` names the failing part
+/// (`.servers[2].port`, `."a b"`, empty at the root).
+pub struct YamlError {
+    pub(pkg) msg: str;
+    pub(pkg) line: u32;
+    pub(pkg) col: u32;
+    pub(pkg) path: str;
+    /// The error is about a key, not its value (`from_str` points at
+    /// the key).
+    pub(pkg) on_key: bool;
+}
+
+impl YamlError {
+    /// ```nabi
+    /// assert(yaml::YamlError::new("bad").message() == "bad");
+    /// ```
+    pub fn new(msg: str) -> YamlError {
+        YamlError { msg: msg, line: 0u32, col: 0u32, path: "", on_key: false }
+    }
+
+    /// `self` one level down: `seg` (`.name`, `[3]`) goes in front of the path.
+    ///
+    /// ```nabi
+    /// assert(yaml::YamlError::new("bad").within("[2]").within(".a").path() == ".a[2]");
+    /// ```
+    pub fn within(self, seg: str) -> YamlError {
+        YamlError { msg: self.msg, line: self.line, col: self.col, path: seg + self.path, on_key: self.on_key }
+    }
+
+    /// What went wrong, without the position.
+    ///
+    /// ```nabi
+    /// _ = try yaml::parse("a: 'x") catch e {
+    ///     assert(e.message().contains("never closed"));
+    ///     return;
+    /// };
+    /// panic("no error");
+    /// ```
+    pub fn message(self) -> str { self.msg }
+
+    /// 1-based line, 0 when the value did not come from text.
+    ///
+    /// ```nabi
+    /// _ = try yaml::parse("a: 1\nb: [") catch e {
+    ///     assert(e.line() == 2);
+    ///     return;
+    /// };
+    /// panic("no error");
+    /// ```
+    pub fn line(self) -> u32 { self.line }
+
+    /// 1-based column in code points, 0 when the value did not come from text.
+    ///
+    /// ```nabi
+    /// _ = try yaml::parse("a: 'x") catch e {
+    ///     assert(e.col() == 4);
+    ///     return;
+    /// };
+    /// panic("no error");
+    /// ```
+    pub fn col(self) -> u32 { self.col }
+
+    /// The failing part (`.servers[2].port`), empty at the root.
+    ///
+    /// ```nabi
+    /// #[derive(yaml::Yaml)]
+    /// struct S { port: u16; }
+    /// _ = try yaml::from_str::<S>("port: x") catch e {
+    ///     assert(e.path() == ".port");
+    ///     return;
+    /// };
+    /// panic("no error");
+    /// ```
+    pub fn path(self) -> str { self.path }
+
+    pub(pkg) fn at_key(self) -> YamlError {
+        YamlError { msg: self.msg, line: self.line, col: self.col, path: self.path, on_key: true }
+    }
+}
+
+impl Display for YamlError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        let s = if self.line > 0u32 {
+            f"{self.line}:{self.col}: {self.msg}"
+        } else if self.path != "" {
+            f"at {self.path}: {self.msg}"
+        } else {
+            self.msg
+        };
+        try f.write_str(s)
+    }
+}
+
+impl Debug for YamlError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(f"YamlError({self})") }
+}
+
+impl Error for YamlError {}
+
+/// How documents are read.
+pub struct ReadOptions {
+    /// The most nodes a document may have, each alias counted as the
+    /// nodes it copies: a guard against alias bombs. Default: 1000000.
+    pub max_nodes: usize = 1000000;
+}
+
+/// How documents are written.
+pub struct Options {
+    /// Spaces per nesting level. Default: 2.
+    pub indent: usize = 2;
+    /// Columns a flow collection may take before it is split over lines
+    /// (`flow` only). Default: 80.
+    pub width: usize = 80;
+    /// Write flow style (`{a: [1, 2]}`) instead of block style.
+    /// Default: false.
+    pub flow: bool = false;
+}
+
+/// A Nabi value as YAML.
+pub trait ToYaml {
+    fn to_yaml(self) -> Value;
+}
+
+/// A Nabi value from YAML; the target type decides how `v` reads.
+pub trait FromYaml {
+    fn from_yaml(v: Value) throws (YamlError) -> Self;
+
+    /// A mapping key of this type that the document leaves out: an
+    /// error, except `T | none` (`none`).
+    fn from_missing() throws (YamlError) -> Self {
+        throw YamlError::new("missing");
+    }
+}
+
+/// Read one document; an empty input is `Null`. A stream of more than
+/// one document is an error (read it with `parse_all`).
+///
+/// ```nabi
+/// let v = try! yaml::parse("name: geom\nsizes: [1, 2.5]\n");
+/// assert(v.get("name")?.as_str() == "geom");
+/// assert(v.get("sizes")?.at(1)?.as_f64() == 2.5);
+/// ```
+pub fn parse(s: str, opts: ReadOptions | none = none) throws (YamlError) -> Value {
+    try read::parse_one(s, opts ?? ReadOptions {})
+}
+
+/// Read every document of a stream (`---` starts one, `...` ends one).
+///
+/// ```nabi
+/// let docs = try! yaml::parse_all("--- 1\n--- 2\n");
+/// assert(docs.len() == 2);
+/// ```
+pub fn parse_all(s: str, opts: ReadOptions | none = none) throws (YamlError) -> List<Value> {
+    try read::parse_all(s, opts ?? ReadOptions {})
+}
+
+/// `x` as a YAML document.
+///
+/// ```nabi
+/// assert(yaml::to_str([1, 2]) == "- 1\n- 2\n");
+/// ```
+pub fn to_str<T: ToYaml>(x: T, opts: Options | none = none) -> str {
+    write::document(x.to_yaml(), opts ?? Options {})
+}
+
+/// Several documents as one stream, each after `---`.
+///
+/// ```nabi
+/// let s = yaml::to_str_all([yaml::Value::Int(Int::from(1)), yaml::Value::Str("a")]);
+/// assert(s == "--- 1\n--- a\n");
+/// ```
+pub fn to_str_all(docs: List<Value>, opts: Options | none = none) -> str {
+    let o = opts ?? Options {};
+    let out = StrBuf::new();
+    for d in docs {
+        let text = write::document(d, o);
+        let inline = match d {
+            Value::Seq(xs) => xs.is_empty() || o.flow,
+            Value::Map(m) => m.is_empty() || o.flow,
+            _ => !text.starts_with("|"),
+        };
+        out.push_str(if inline { "--- " } else { "---\n" });
+        out.push_str(text);
+    }
+    out.to_str()
+}
+
+/// Read a document as a `T`; errors carry the `line:col` of the part
+/// that did not fit.
+///
+/// ```nabi
+/// #[derive(yaml::Yaml)]
+/// struct Server { host: str; port: u16 = 80; }
+/// let s = try! yaml::from_str::<Server>("host: example.org");
+/// assert(s.port == 80);
+/// ```
+pub fn from_str<T: FromYaml>(s: str) throws (YamlError) -> T {
+    let v = try parse(s);
+    try T::from_yaml(v) catch e { throw read::locate(s, e); }
+}
+
+/// `x` as a `Value`.
+///
+/// ```nabi
+/// assert(yaml::to_value("a") == yaml::Value::Str("a"));
+/// ```
+pub fn to_value<T: ToYaml>(x: T) -> Value { x.to_yaml() }
+
+/// `v` as a `T`.
+///
+/// ```nabi
+/// let n = try! yaml::from_value::<i32>(yaml::Value::Int(Int::from(7)));
+/// assert(n == 7);
+/// ```
+pub fn from_value<T: FromYaml>(v: Value) throws (YamlError) -> T {
+    try T::from_yaml(v)
+}
+
+/// `from_value`, errors placed under `seg`.
+pub(pkg) fn from_value_at<T: FromYaml>(v: Value, seg: str) throws (YamlError) -> T {
+    try T::from_yaml(v) catch e { throw e.within(seg); }
+}
+
+pub(pkg) fn mismatch<T>(v: Value) -> YamlError {
+    YamlError::new(f"expected {T::type_name()}, found {v.kind()}")
+}
+
+/// The path segment of key `k` (`.k`, `."a b"`).
+pub(pkg) fn seg(k: str) -> str { read::seg(k) }
+
+// Derive support. The template's names resolve here, so these are
+// `pub(pkg)`; `dead_code` misses uses inside the template.
+
+/// The keys read into a struct or a named variant.
+pub(pkg) struct Fields {
+    vals: Mapping;
+    ctx: str;
+}
+
+impl Fields {
+    /// `v` as the keys of `ctx`; a key not in `names` is an error.
+    #[allow(dead_code)]
+    pub(pkg) fn of(v: Value, ctx: str, names: List<str>) throws (YamlError) -> Fields {
+        let m = match v {
+            Value::Map(m) => m,
+            _ => throw YamlError::new(f"expected {ctx} (a mapping), found {v.kind()}"),
+        };
+        for k in m.keys() {
+            let s = match k {
+                Value::Str(s) => s,
+                _ => throw YamlError::new(f"expected {ctx} (a mapping with string keys), found key {k}"),
+            };
+            if !names.iter().any(|n| n == s) {
+                throw YamlError::new(f"unknown field `{s}` in {ctx}").within(seg(s)).at_key();
+            }
+        }
+        Fields { vals: m, ctx: ctx }
+    }
+
+    #[allow(dead_code)]
+    pub(pkg) fn has(self, name: str) -> bool { self.vals.contains_key(name) }
+
+    /// Key `name` as a `T`: its value, or `T::from_missing()` when absent.
+    pub(pkg) fn get<T: FromYaml>(self, name: str) throws (YamlError) -> T {
+        if let v: Value = self.vals.get(name) { return try from_value_at::<T>(v, seg(name)); }
+        try T::from_missing() catch _ { throw YamlError::new(f"missing field `{name}` in {self.ctx}"); }
+    }
+}
+
+/// Tuple values: one value as itself, more as a sequence.
+#[allow(dead_code)]
+pub(pkg) fn pack(xs: List<Value>) -> Value {
+    if xs.len() == 1 { xs[0] } else { Value::Seq(xs) }
+}
+
+/// `pack` reversed: `n` values of `ctx`.
+#[allow(dead_code)]
+pub(pkg) fn unpack(v: Value, ctx: str, n: usize) throws (YamlError) -> List<Value> {
+    if n == 1 { return [v]; }
+    let xs = match v {
+        Value::Seq(xs) => xs,
+        _ => throw YamlError::new(f"expected {ctx} (a sequence of {n}), found {v.kind()}"),
+    };
+    if xs.len() != n { throw YamlError::new(f"{ctx} takes {n} values, found {xs.len()}"); }
+    xs
+}
+
+/// A mapping of one string key to `v`.
+#[allow(dead_code)]
+pub(pkg) fn single(k: str, v: Value) -> Value {
+    let m = Mapping::new();
+    m.set(k, v);
+    Value::Map(m)
+}
+
+/// `v` as a variant of enum `ctx`: `V` for a unit variant, else
+/// `{V: payload}`. Yields (variant name, payload or `none`).
+#[allow(dead_code)]
+pub(pkg) fn variant_of(v: Value, ctx: str) throws (YamlError) -> (str, Value | none) {
+    match v {
+        Value::Str(s) => (s, none),
+        Value::Map(m) => {
+            if m.len() != 1 { throw YamlError::new(f"expected a {ctx} variant (a mapping with one key), found {m.len()} keys"); }
+            let (k, x) = m.entries()[0];
+            match k {
+                Value::Str(s) => (s, x),
+                _ => throw YamlError::new(f"expected a {ctx} variant name, found {k.kind()}"),
+            }
+        },
+        _ => throw YamlError::new(f"expected a {ctx} variant, found {v.kind()}"),
+    }
+}
+
+/// The payload of variant `name`; an error for a bare `V`.
+#[allow(dead_code)]
+pub(pkg) fn payload(p: Value | none, ctx: str, name: str) throws (YamlError) -> Value {
+    match p {
+        x: Value => x,
+        none => throw YamlError::new(f"variant `{ctx}::{name}` needs a value"),
+    }
+}
+
+/// A unit variant written `{V: ..}` is an error unless the payload is null.
+#[allow(dead_code)]
+pub(pkg) fn no_payload(p: Value | none, ctx: str, name: str) throws (YamlError) {
+    if let x: Value = p {
+        if x != Value::Null { throw YamlError::new(f"variant `{ctx}::{name}` takes no value").within(seg(name)); }
+    }
+}
+
+#[allow(dead_code)]
+pub(pkg) fn unknown_variant(v: str, ctx: str) -> YamlError {
+    YamlError::new(f"`{v}` is not a variant of {ctx}")
+}
+
+/// `#[derive(Yaml)]`: `ToYaml` + `FromYaml` for a struct or an enum.
+/// Named struct -> mapping; tuple struct -> sequence (one field: the
+/// field itself); unit struct -> `null`. Enum variants: unit `V`, tuple
+/// `{V: x}` / `{V: [a, b]}`, named `{V: {..}}`. A missing key takes its
+/// default (`f: T = expr`), else `none` for `T | none`, else is an error.
+///
+/// ```nabi
+/// #[derive(yaml::Yaml, PartialEq, Debug)]
+/// enum Shape { Dot, Circle(f64), Rect { w: f64; h: f64; } }
+///
+/// let s = yaml::to_str(Shape::Rect { w: 2.0, h: 3.0 });
+/// assert(s == "Rect:\n  w: 2.0\n  h: 3.0\n");
+/// assert(try! yaml::from_str::<Shape>(s) == Shape::Rect { w: 2.0, h: 3.0 });
+/// assert(try! yaml::from_str::<Shape>("Dot") == Shape::Dot);
+/// ```
+#[impl_derive(Yaml)]
+pub @derive {
+    @where_all(pkg::ToYaml)
+    impl pkg::ToYaml for @Self {
+        fn to_yaml(self) -> pkg::Value {
+            @if_struct {
+                @apply_if(@Self.is_tuple) {
+                    return pkg::pack([@for_fields { pkg::to_value::<@field.type>(self.@field), }]);
+                }
+                @apply_if(@Self.is_unit) {
+                    return pkg::Value::Null;
+                }
+                @apply_if(@Self.is_named) {
+                    let m = pkg::Mapping::new();
+                    @for_fields {
+                        m.set(@field.name.as_str(), pkg::to_value::<@field.type>(self.@field));
+                    }
+                    return pkg::Value::Map(m);
+                }
+            }
+            @if_enum {
+                return match self {
+                    @for_variants {
+                        @variant.pattern => {
+                            @apply_if(@variant.is_unit) {
+                                pkg::Value::Str(@variant.name.as_str())
+                            }
+                            @apply_if(@variant.is_tuple) {
+                                pkg::single(@variant.name.as_str(), pkg::pack([@for_variant_fields { pkg::to_value::<@field.type>(@field), }]))
+                            }
+                            @apply_if(@variant.is_named) {
+                                let fs = pkg::Mapping::new();
+                                @for_variant_fields {
+                                    fs.set(@field.name.as_str(), pkg::to_value::<@field.type>(@field));
+                                }
+                                pkg::single(@variant.name.as_str(), pkg::Value::Map(fs))
+                            }
+                        },
+                    }
+                };
+            }
+        }
+    }
+
+    @where_all(pkg::FromYaml)
+    impl pkg::FromYaml for @Self {
+        fn from_yaml(v: pkg::Value) throws (pkg::YamlError) -> Self {
+            @if_struct {
+                @apply_if(@Self.is_tuple) {
+                    let xs = try pkg::unpack(v, @Self.as_str(), [@for_fields { 0, }].len());
+                    return @Self(@for_fields {
+                        try pkg::from_value_at::<@field.type>(xs[@field.name], if xs.len() == 1 { "" } else { "[" + @field.name.as_str() + "]" }),
+                    });
+                }
+                @apply_if(@Self.is_unit) {
+                    if v != pkg::Value::Null { throw pkg::YamlError::new(f"expected {@Self.as_str()} (null), found {v.kind()}"); }
+                    return @Self;
+                }
+                @apply_if(@Self.is_named) {
+                    let fs = try pkg::Fields::of(v, @Self.as_str(), [@for_fields { @field.name.as_str(), }]);
+                    return @Self {
+                        @for_fields {
+                            @apply_if(@field.has_default) {
+                                @field: if fs.has(@field.name.as_str()) {
+                                    try fs.get::<@field.type>(@field.name.as_str())
+                                } else {
+                                    @field.default
+                                },
+                            }
+                            @apply_if(!@field.has_default) {
+                                @field: try fs.get::<@field.type>(@field.name.as_str()),
+                            }
+                        }
+                    };
+                }
+            }
+            @if_enum {
+                let (name, p) = try pkg::variant_of(v, @Self.as_str());
+                @for_variants {
+                    if name == @variant.name.as_str() {
+                        @apply_if(@variant.is_unit) {
+                            try pkg::no_payload(p, @Self.as_str(), name);
+                            return @Self.name::@variant.name;
+                        }
+                        @apply_if(@variant.is_tuple) {
+                            let n = [@for_variant_fields { 0, }].len();
+                            let ctx = @Self.as_str() + "::" + name;
+                            let xs = try pkg::unpack(try pkg::payload(p, @Self.as_str(), name), ctx, n) catch e { throw e.within(pkg::seg(name)); };
+                            return @Self.name::@variant.name(@for_variant_fields {
+                                try pkg::from_value_at::<@field.type>(xs[@field.name], pkg::seg(name) + if n == 1 { "" } else { "[" + @field.name.as_str() + "]" }),
+                            });
+                        }
+                        @apply_if(@variant.is_named) {
+                            let ctx = @Self.as_str() + "::" + name;
+                            let fs = try pkg::Fields::of(try pkg::payload(p, @Self.as_str(), name), ctx,
+                                [@for_variant_fields { @field.name.as_str(), }]) catch e { throw e.within(pkg::seg(name)); };
+                            return @Self.name::@variant.name {
+                                @for_variant_fields {
+                                    @apply_if(@field.has_default) {
+                                        @field.name: if fs.has(@field.name.as_str()) {
+                                            try fs.get::<@field.type>(@field.name.as_str()) catch e { throw e.within(pkg::seg(name)); }
+                                        } else {
+                                            @field.default
+                                        },
+                                    }
+                                    @apply_if(!@field.has_default) {
+                                        @field.name: try fs.get::<@field.type>(@field.name.as_str()) catch e { throw e.within(pkg::seg(name)); },
+                                    }
+                                }
+                            };
+                        }
+                    }
+                }
+                throw pkg::unknown_variant(name, @Self.as_str());
+            }
+        }
+    }
+}

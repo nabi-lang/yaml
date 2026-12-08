@@ -1,0 +1,130 @@
+// Typed decode / encode with `#[derive(Yaml)]` and the built-in
+// conversions; decode errors with their path and `line:col`.
+
+use sup::{expect, yaml};
+use pkg::Value;
+
+#[derive(Yaml, Clone, PartialEq, Debug)]
+struct Server {
+    host: str;
+    port: u16 = 8080;
+    tags: List<str>;
+    weight: f64 | none;
+}
+
+#[derive(Yaml, Clone, PartialEq, Debug)]
+enum Mode { Off, Fixed(i32), Pair(str, bool), Range { lo: i64; hi: i64; } }
+
+#[derive(Yaml, Clone, PartialEq, Debug)]
+struct Config {
+    name: str;
+    servers: List<Server>;
+    mode: Mode;
+    limits: Dict<str, u32>;
+    point: (i32, f64);
+    ids: Dict<i64, str>;
+}
+
+#[derive(Yaml, PartialEq, Debug)]
+struct Unit;
+
+#[derive(Yaml, PartialEq, Debug)]
+struct Wrap(i32);
+
+#[derive(Yaml, PartialEq, Debug)]
+struct Two(str, i32);
+
+const DOC: str = "name: demo
+servers:
+  - host: a.example
+    port: 80
+    tags: [web, eu]
+    weight: 0.5
+  - host: b.example
+    tags: []
+mode:
+  Range: {lo: -1, hi: 10}
+limits: {cpu: 4, mem: 2048}
+point: [3, 1.5]
+ids:
+  1: one
+  2: two
+";
+
+#[test]
+fn decode_and_round_trip() {
+    let c = try! pkg::from_str::<Config>(DOC);
+    expect(c.servers[1].port == 8080u16, "default");
+    expect(c.servers[1].weight is none, "absent optional");
+    expect(c.servers[0].weight == 0.5, "present optional");
+    expect(c.mode == Mode::Range { lo: -1, hi: 10 }, "enum");
+    expect(c.limits.get("mem") == 2048u32, "dict");
+    expect(c.point == (3, 1.5), "tuple");
+    expect(c.ids.get(2i64) == "two", "int keys");
+    let text = pkg::to_str(c);
+    expect(try! pkg::from_str::<Config>(text) == c, f"round trip:\n{text}");
+    expect(try! pkg::from_value::<Config>(pkg::to_value(c)) == c, "via Value");
+}
+
+#[test]
+fn encode_shapes() {
+    expect(pkg::to_str(Mode::Off) == "Off\n", "unit variant");
+    expect(pkg::to_str(Mode::Fixed(3)) == "Fixed: 3\n", "one-field variant");
+    expect(pkg::to_str(Mode::Pair("x", true)) == "Pair:\n  - x\n  - true\n", "tuple variant");
+    expect(pkg::to_str(Unit) == "null\n", "unit struct");
+    expect(pkg::to_str(Wrap(4)) == "4\n", "newtype");
+    expect(pkg::to_str(Two("a", 1)) == "- a\n- 1\n", "tuple struct");
+    let s = Server { host: "h", tags: ["a: b"], weight: none };
+    expect(pkg::to_str(s) == "host: h\nport: 8080\ntags:\n  - \"a: b\"\nweight: null\n", pkg::to_str(s));
+    expect(try! pkg::from_str::<Unit>("~") == Unit, "unit back");
+    expect(try! pkg::from_str::<Two>("[a, 1]") == Two("a", 1), "tuple back");
+    expect(try! pkg::from_str::<Mode>("Pair: [x, false]") == Mode::Pair("x", false), "tuple variant back");
+    expect(try! pkg::from_str::<Mode>("{Off: null}") == Mode::Off, "unit variant with null");
+}
+
+#[test]
+fn builtin_conversions() {
+    expect(try! pkg::from_str::<List<u8>>("[1, 2, 255]") == [1u8, 2u8, 255u8], "u8");
+    expect(try! pkg::from_str::<char>("x") == 'x', "char");
+    expect(try! pkg::from_str::<f32>("0.1") == 0.1f32, "f32");
+    expect(try! pkg::from_str::<f64>("3") == 3.0, "an int as a float");
+    expect(try! pkg::from_str::<int>("123456789012345678901234567890") == try! Int::parse_radix("123456789012345678901234567890", 10u32), "Int");
+    expect(try! pkg::from_str::<[i32; 3]>("[1, 2, 3]") == [1, 2, 3], "array");
+    expect(try! pkg::from_str::<Set<str>>("[a, b, a]").len() == 2, "set");
+    expect(try! pkg::from_str::<str | none>("~") is none, "none");
+    expect(try! pkg::from_str::<Dict<bool, i32>>("{true: 1, false: 0}").get(true) == 1, "bool keys");
+    expect(try! pkg::from_str::<Value>("[1]") == Value::Seq([Value::Int(Int::from(1))]), "Value itself");
+    expect(pkg::to_str(1.5f32) == "1.5\n", "f32 shortest");
+}
+
+fn err(s: str) -> str {
+    _ = try pkg::from_str::<Config>(s) catch e { return f"{e} [{e.path()}]"; };
+    panic("no error");
+}
+
+#[test]
+fn decode_errors() {
+    let bad_port = DOC.replace("port: 80", "port: 80000");
+    let e = err(bad_port);
+    expect(e == "4:11: integer 80000 is out of range for u16 [.servers[0].port]", e);
+    let e = err(DOC.replace("    weight: 0.5\n", "    weight: x\n"));
+    expect(e == "6:13: expected f64, found string [.servers[0].weight]", e);
+    let e = err(DOC.replace("name: demo\n", ""));
+    expect(e == "1:1: missing field `name` in Config []", e);
+    let e = err(DOC.replace("  Range: {lo: -1, hi: 10}", "  Spin: 3"));
+    expect(e == "10:3: `Spin` is not a variant of Mode [.mode]", e);
+    let e = err(DOC + "extra: 1\n");
+    expect(e == "16:1: unknown field `extra` in Config [.extra]", e);
+    let e = err(DOC.replace("limits: {cpu: 4,", "limits: {cpu: -4,"));
+    expect(e == "11:15: integer -4 is out of range for u32 [.limits.cpu]", e);
+    let e = err(DOC.replace("  1: one", "  x: one"));
+    expect(e.contains("expected i64, found string") && e.ends_with("[.ids.x]"), e);
+    let e = err(DOC.replace("point: [3, 1.5]", "point: [3]"));
+    expect(e == "12:8: expected 2 items, found 1 [.point]", e);
+    // a value made in code has a path but no position
+    _ = try pkg::from_value::<Server>(yaml("{host: 1, tags: []}")) catch e {
+        expect(f"{e}" == "at .host: expected str, found integer", f"{e}");
+        return;
+    };
+    panic("no error");
+}

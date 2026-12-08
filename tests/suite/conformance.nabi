@@ -1,0 +1,108 @@
+// yaml-test-suite: every valid case reads to the value its events
+// describe and writes back to the same value, block and flow; every
+// invalid case fails.
+
+use sup::{canon, expect};
+use pkg::{Options, Value};
+use std::fs;
+
+struct Case {
+    name: str;
+    doc: List<u8>;
+    docs: usize;
+    /// Canonical value of each document, tab-separated (valid cases);
+    /// `!dup`: a mapping repeats a key, which this reader rejects.
+    want: str;
+}
+
+fn hex_bytes(h: str) -> List<u8> {
+    let out: List<u8> = List::with_capacity(h.len() / 2);
+    let i = 0usize;
+    while i + 1 < h.len() {
+        let n = (try? Int::parse_radix(h[i:i + 2], 16u32)) ?? Int::from(0);
+        out.push((n.to_i64() ?? 0) as u8);
+        i += 2;
+    }
+    out
+}
+
+fn cases(file: str) -> List<Case> {
+    let text = try fs::read_to_str(file) catch e { panic(f"{e}"); };
+    let out: List<Case> = List::new();
+    for line in text.lines() {
+        if line.starts_with("#") || line.is_empty() { continue; }
+        let parts = line.splitn(4, "\t").to_list();
+        let docs = if parts.len() > 2 { (try? parts[2].parse::<usize>()) ?? 0 } else { 0 };
+        out.push(Case {
+            name: parts[0], doc: hex_bytes(parts[1]), docs: docs,
+            want: if parts.len() > 3 { parts[3] } else { "" },
+        });
+    }
+    out
+}
+
+fn text_of(c: Case) -> str {
+    try str::from_utf8(c.doc) catch e { panic(f"{c.name}: {e}"); }
+}
+
+fn canon_all(docs: List<Value>) -> str { docs.map(|d| canon(d)).to_list().join("\t") }
+
+#[test]
+fn suite_valid() {
+    let ok = 0;
+    let bad: List<str> = List::new();
+    for c in cases("tests/valid.txt") {
+        let s = text_of(c);
+        // 2JQS and X38W repeat a key, which YAML forbids and this reader
+        // rejects; the suite checks only their syntax
+        if c.want == "!dup" {
+            _ = try pkg::parse_all(s) catch e {
+                if e.message().contains("appears twice") { ok += 1; } else { bad.push(f"{c.name}: {e}"); }
+                continue;
+            };
+            bad.push(f"{c.name}: a repeated key was taken");
+            continue;
+        }
+        let docs = try pkg::parse_all(s) catch e {
+            bad.push(f"{c.name}: {e}");
+            continue;
+        };
+        let got = canon_all(docs);
+        if docs.len() != c.docs || got != c.want {
+            bad.push(f"{c.name}: got\n  {got}\nwant\n  {c.want}");
+            continue;
+        }
+        // written back, block and flow, it reads the same
+        let good = true;
+        for o in [Options {}, Options { flow: true, width: 40 }, Options { indent: 4 }] {
+            let text = pkg::to_str_all(docs, o);
+            let back = try pkg::parse_all(text) catch e {
+                bad.push(f"{c.name}: output does not read back ({e}):\n{text}");
+                good = false;
+                continue;
+            };
+            if canon_all(back) != c.want {
+                bad.push(f"{c.name}: output reads back differently:\n{text}\n  {canon_all(back)}");
+                good = false;
+            }
+        }
+        if good { ok += 1; }
+    }
+    println(f"yaml-test-suite valid: {ok} passed");
+    expect(bad.is_empty(), f"{bad.len()} failed:\n" + bad.join("\n"));
+}
+
+#[test]
+fn suite_invalid() {
+    let ok = 0;
+    let bad: List<str> = List::new();
+    for c in cases("tests/invalid.txt") {
+        _ = try pkg::parse_all(text_of(c)) catch _ {
+            ok += 1;
+            continue;
+        };
+        bad.push(c.name);
+    }
+    println(f"yaml-test-suite invalid: {ok} rejected");
+    expect(bad.is_empty(), f"{bad.len()} accepted: " + bad.join(", "));
+}

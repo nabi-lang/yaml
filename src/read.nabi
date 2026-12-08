@@ -1,0 +1,669 @@
+//! The reader: tokens to `Value`s. A recursive descent over the
+//! scanner's token stream that builds the tree as it goes: anchors are
+//! kept per document and an alias is a copy of its node, so the tree
+//! has no shared parts; core-schema tags resolve each scalar.
+
+use pkg::scan;
+use pkg::scan::{Scanner, Token};
+use pkg::{Mapping, ReadOptions, Value, YamlError};
+
+/// Collections may nest this deep.
+pub const MAX_DEPTH: usize = 512;
+
+const CORE: str = "tag:yaml.org,2002:";
+
+struct Anchor {
+    v: Value;
+    /// Nodes in it, aliases counted as what they copy.
+    size: u64;
+}
+
+struct Reader {
+    sc: Scanner;
+    anchors: Dict<str, Anchor>;
+    /// Tag handles of the current document.
+    handles: Dict<str, str>;
+    /// Nodes read so far, aliases counted as what they copy.
+    nodes: u64;
+    max_nodes: u64;
+    depth: usize;
+    /// `locate` mode: where the value / key at path `want` starts (byte
+    /// offset + 1; 0 = not seen).
+    locating: bool;
+    want: str;
+    hit_val: usize;
+    hit_key: usize;
+}
+
+fn reader(s: str, o: ReadOptions) throws (YamlError) -> Reader {
+    Reader {
+        sc: try scan::scanner(s), anchors: Dict::new(), handles: Dict::new(), nodes: 0u64,
+        max_nodes: o.max_nodes as u64, depth: 0, locating: false, want: "", hit_val: 0, hit_key: 0,
+    }
+}
+
+/// Every document of `s`.
+pub fn parse_all(s: str, o: ReadOptions) throws (YamlError) -> List<Value> {
+    let r = try reader(s, o);
+    try r.stream()
+}
+
+/// The one document of `s`; an empty stream is null.
+pub fn parse_one(s: str, o: ReadOptions) throws (YamlError) -> Value {
+    let r = try reader(s, o);
+    let docs = try r.stream();
+    if docs.len() > 1 {
+        throw r.second_doc();
+    }
+    docs.get(0) ?? Value::Null
+}
+
+/// `e` (from decoding `s`'s value) with the `line:col` of `e.path`.
+pub fn locate(s: str, e: YamlError) -> YamlError {
+    let r = try reader(s, ReadOptions {}) catch _ { return e; };
+    r.locating = true;
+    r.want = e.path;
+    _ = try r.stream() catch _ { return e; };
+    let hit = if e.on_key && r.hit_key > 0 { r.hit_key } else { r.hit_val };
+    if hit == 0 { return e; }
+    let out = scan::fail(s, hit - 1, e.msg);
+    out.path = e.path;
+    out.on_key = e.on_key;
+    out
+}
+
+/// What a token is, for messages.
+fn what(t: Token) -> str {
+    let k = t.kind;
+    if k == scan::STREAM_END { return "the end of the input"; }
+    if k == scan::VERSION { return "a `%YAML` directive"; }
+    if k == scan::TAG_DIRECTIVE { return "a `%TAG` directive"; }
+    if k == scan::DOC_START { return "`---`"; }
+    if k == scan::DOC_END { return "`...`"; }
+    if k == scan::BLOCK_SEQ { return "a `- ` sequence"; }
+    if k == scan::BLOCK_MAP { return "a mapping"; }
+    if k == scan::BLOCK_END { return "the end of a block"; }
+    if k == scan::FLOW_SEQ { return "`[`"; }
+    if k == scan::FLOW_SEQ_END { return "`]`"; }
+    if k == scan::FLOW_MAP { return "`{`"; }
+    if k == scan::FLOW_MAP_END { return "`}`"; }
+    if k == scan::ENTRY { return "`- `"; }
+    if k == scan::FLOW_ENTRY { return "`,`"; }
+    if k == scan::KEY { return "a mapping key"; }
+    if k == scan::VALUE { return "`:`"; }
+    if k == scan::ALIAS { return f"alias `*{t.text}`"; }
+    if k == scan::ANCHOR { return f"anchor `&{t.text}`"; }
+    if k == scan::TAG { return "a tag"; }
+    "a scalar"
+}
+
+/// A key's path segment: `.name`, or `."a b"` unless the name is bare.
+pub fn seg(k: str) -> str {
+    let bare = !k.is_empty() && k.bytes().all(|b| (b >= 0x30u8 && b <= 0x39u8) || (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8) || b == 0x5Fu8 || b == 0x2Du8);
+    if bare { "." + k } else { "." + pkg::write::quoted(k) }
+}
+
+fn key_seg(k: Value) -> str {
+    match k {
+        Value::Str(s) => seg(s),
+        _ => "." + pkg::write::quoted(pkg::write::flow_text(k)),
+    }
+}
+
+impl Reader {
+    fn at(self, t: Token, msg: str) -> YamlError { scan::fail(self.sc.s, t.at, msg) }
+
+    fn peek(ref self) throws (YamlError) -> Token { try self.sc.peek_token() }
+
+    fn next(ref self) throws (YamlError) -> Token { try self.sc.next_token() }
+
+    fn second_doc(ref self) -> YamlError {
+        YamlError::new("the input holds more than one document; read it with `parse_all`")
+    }
+
+    fn stream(ref self) throws (YamlError) -> List<Value> {
+        let docs: List<Value> = List::new();
+        // a bare document (no `---`) may start the stream, or follow `...`
+        let bare_ok = true;
+        loop {
+            let t = try self.peek();
+            if t.kind == scan::STREAM_END { break; }
+            if t.kind == scan::DOC_END {
+                _ = try self.next();
+                bare_ok = true;
+                continue;
+            }
+            self.anchors = Dict::new();
+            self.handles = Dict::new();
+            let dirs = false;
+            let version = false;
+            loop {
+                let d = try self.peek();
+                if d.kind == scan::VERSION {
+                    if !bare_ok { throw self.at(d, "a directive must follow `...`: end the previous document with `...` first"); }
+                    if version { throw self.at(d, "a document has at most one `%YAML` directive"); }
+                    version = true;
+                    try self.version(d);
+                } else if d.kind == scan::TAG_DIRECTIVE {
+                    if !bare_ok { throw self.at(d, "a directive must follow `...`: end the previous document with `...` first"); }
+                    if self.handles.contains_key(d.text) { throw self.at(d, f"tag handle `{d.text}` is declared twice"); }
+                    if !(d.text == "!" || d.text == "!!" || (d.text.starts_with("!") && d.text.ends_with("!") && d.text.len() > 2)) {
+                        throw self.at(d, f"`{d.text}` is not a tag handle; write `!`, `!!` or `!name!`");
+                    }
+                    self.handles.insert(d.text, d.extra);
+                } else {
+                    break;
+                }
+                _ = try self.next();
+                dirs = true;
+            }
+            let t = try self.peek();
+            if t.kind == scan::DOC_START {
+                _ = try self.next();
+            } else if dirs {
+                throw self.at(t, f"directives must be followed by `---`, found {what(t)}");
+            } else if !bare_ok {
+                throw self.at(t, f"expected `---` before the next document, found {what(t)}");
+            }
+            let c = try self.peek();
+            let k = c.kind;
+            let v = if k == scan::DOC_START || k == scan::DOC_END || k == scan::STREAM_END || k == scan::VERSION || k == scan::TAG_DIRECTIVE {
+                Value::Null
+            } else {
+                try self.node(true, false, "")
+            };
+            docs.push(v);
+            let e = try self.peek();
+            if e.kind == scan::DOC_END {
+                _ = try self.next();
+                bare_ok = true;
+            } else if e.kind == scan::DOC_START || e.kind == scan::STREAM_END {
+                bare_ok = false;
+            } else if e.kind == scan::VERSION || e.kind == scan::TAG_DIRECTIVE {
+                throw self.at(e, "a directive must follow `...`: end the previous document with `...` first");
+            } else {
+                throw self.at(e, f"expected the end of the document, found {what(e)}; check the indentation");
+            }
+        }
+        docs
+    }
+
+    fn version(ref self, d: Token) throws (YamlError) {
+        let (maj, min) = d.text.split_once(".") ?? { throw self.at(d, f"`%YAML {d.text}` is not a version; write `%YAML 1.2`"); };
+        let ok = !maj.is_empty() && !min.is_empty() && maj.bytes().all(|b| b >= 0x30u8 && b <= 0x39u8)
+            && min.bytes().all(|b| b >= 0x30u8 && b <= 0x39u8);
+        if !ok { throw self.at(d, f"`%YAML {d.text}` is not a version; write `%YAML 1.2`"); }
+        if maj != "1" { throw self.at(d, f"YAML {d.text} is not supported; this reader takes YAML 1.x"); }
+    }
+
+    /// The full tag of a TAG token.
+    fn tag_of(self, t: Token) throws (YamlError) -> str {
+        if t.style == 0x3Cu8 { return t.extra; }
+        if t.text == "!" && t.extra.is_empty() { return "!"; }
+        let prefix = self.handles.get(t.text) ?? {
+            if t.text == "!" {
+                "!"
+            } else if t.text == "!!" {
+                CORE
+            } else {
+                throw self.at(t, f"tag handle `{t.text}` is not declared; add `%TAG {t.text} <prefix>` before `---`");
+            }
+        };
+        prefix + t.extra
+    }
+
+    fn count(ref self, n: u64, t: Token) throws (YamlError) {
+        self.nodes += n;
+        if self.nodes > self.max_nodes {
+            throw self.at(t, f"the document has more than {self.max_nodes} nodes once its aliases are expanded; raise `Options::max_nodes` if this is expected");
+        }
+    }
+
+    fn mark(ref self, path: str, t: Token) {
+        if self.locating && self.hit_val == 0 && path == self.want { self.hit_val = t.at + 1; }
+    }
+
+    /// One node. `block`: block collections may start here;
+    /// `indentless`: so may a `- ` sequence at the parent key's column.
+    fn node(ref self, block: bool, indentless: bool, path: str) throws (YamlError) -> Value {
+        let t = try self.peek();
+        self.mark(path, t);
+        if t.kind == scan::ALIAS {
+            _ = try self.next();
+            let a = self.anchors.get(t.text) ?? {
+                throw self.at(t, f"alias `*{t.text}` names no anchor; define `&{t.text}` on a node before it");
+            };
+            try self.count(a.size, t);
+            return copy(a.v);
+        }
+        let anchor: str | none = none;
+        let tag: str | none = none;
+        let tag_tok = t;
+        loop {
+            let p = try self.peek();
+            if p.kind == scan::ANCHOR {
+                if anchor is str { throw self.at(p, "a node has at most one anchor"); }
+                anchor = p.text;
+            } else if p.kind == scan::TAG {
+                if tag is str { throw self.at(p, "a node has at most one tag"); }
+                tag = try self.tag_of(p);
+                tag_tok = p;
+            } else {
+                break;
+            }
+            _ = try self.next();
+        }
+        let start = self.nodes;
+        let t = try self.peek();
+        let props = anchor is str || tag is str;
+        if self.depth >= MAX_DEPTH {
+            throw self.at(t, f"collections nest deeper than {MAX_DEPTH} levels");
+        }
+        let v = if t.kind == scan::SCALAR {
+            _ = try self.next();
+            try self.scalar(t, tag, tag_tok)
+        } else if t.kind == scan::FLOW_SEQ {
+            try self.seq_tag(tag, tag_tok);
+            try self.flow_seq(path)
+        } else if t.kind == scan::FLOW_MAP {
+            try self.map_tag(tag, tag_tok);
+            try self.flow_map(path)
+        } else if block && t.kind == scan::BLOCK_SEQ {
+            try self.seq_tag(tag, tag_tok);
+            try self.block_seq(path)
+        } else if block && t.kind == scan::BLOCK_MAP {
+            try self.map_tag(tag, tag_tok);
+            try self.block_map(path)
+        } else if block && indentless && t.kind == scan::ENTRY {
+            try self.seq_tag(tag, tag_tok);
+            try self.indentless_seq(path)
+        } else if props {
+            // a node of only properties: an empty scalar
+            let e = Token { kind: scan::SCALAR, text: "", extra: "", style: scan::PLAIN, at: t.at, line: t.line, col: t.col };
+            try self.scalar(e, tag, tag_tok)
+        } else {
+            throw self.at(t, f"expected a value, found {what(t)}");
+        };
+        try self.count(1u64, t);
+        if let a: str = anchor {
+            self.anchors.insert(a, Anchor { v: v, size: self.nodes - start });
+        }
+        v
+    }
+
+    fn seq_tag(self, tag: str | none, t: Token) throws (YamlError) {
+        if let g: str = tag {
+            if g == CORE + "map" || scalar_tag(g) {
+                throw self.at(t, f"tag `{short(g)}` does not fit a sequence");
+            }
+        }
+    }
+
+    fn map_tag(self, tag: str | none, t: Token) throws (YamlError) {
+        if let g: str = tag {
+            if g == CORE + "seq" || scalar_tag(g) {
+                throw self.at(t, f"tag `{short(g)}` does not fit a mapping");
+            }
+        }
+    }
+
+    fn scalar(self, t: Token, tag: str | none, tt: Token) throws (YamlError) -> Value {
+        let s = t.text;
+        let g = match tag {
+            none => return if t.style == scan::PLAIN { resolve(s) } else { Value::Str(s) },
+            x: str => x,
+        };
+        if g == "!" || g == CORE + "str" { return Value::Str(s); }
+        if !g.starts_with(CORE) { return Value::Str(s); }
+        let name = g[CORE.len():];
+        let v = resolve(s);
+        let k = v.kind();
+        let ok = match name {
+            "null" => k == "null",
+            "bool" => k == "bool",
+            "int" => k == "integer",
+            "float" => k == "float" || k == "integer",
+            "seq" | "map" => throw self.at(tt, f"tag `!!{name}` does not fit a scalar"),
+            _ => return Value::Str(s),
+        };
+        if !ok {
+            let a = if name == "int" { "an" } else { "a" };
+            throw self.at(t, f"`{s}` is not {a} {name}, as its tag `!!{name}` says");
+        }
+        if name == "float" {
+            if let n: int = v.as_int() { return Value::Float(n.to_f64()); }
+        }
+        v
+    }
+
+    fn enter(ref self) { self.depth += 1; }
+
+    fn leave(ref self) { self.depth -= 1; }
+
+    fn block_seq(ref self, path: str) throws (YamlError) -> Value {
+        _ = try self.next();
+        self.enter();
+        let xs: List<Value> = List::new();
+        loop {
+            let t = try self.peek();
+            if t.kind == scan::ENTRY {
+                _ = try self.next();
+                let n = try self.peek();
+                let p = if self.locating { f"{path}[{xs.len()}]" } else { "" };
+                if n.kind == scan::ENTRY || n.kind == scan::BLOCK_END {
+                    self.mark(p, n);
+                    try self.count(1u64, n);
+                    xs.push(Value::Null);
+                } else {
+                    xs.push(try self.node(true, false, p));
+                }
+            } else if t.kind == scan::BLOCK_END {
+                _ = try self.next();
+                break;
+            } else {
+                throw self.at(t, f"expected a `- ` entry, found {what(t)}; check the indentation");
+            }
+        }
+        self.leave();
+        Value::Seq(xs)
+    }
+
+    fn indentless_seq(ref self, path: str) throws (YamlError) -> Value {
+        self.enter();
+        let xs: List<Value> = List::new();
+        loop {
+            let t = try self.peek();
+            if t.kind != scan::ENTRY { break; }
+            _ = try self.next();
+            let n = try self.peek();
+            let p = if self.locating { f"{path}[{xs.len()}]" } else { "" };
+            if n.kind == scan::ENTRY || n.kind == scan::KEY || n.kind == scan::VALUE || n.kind == scan::BLOCK_END {
+                self.mark(p, n);
+                try self.count(1u64, n);
+                xs.push(Value::Null);
+            } else {
+                xs.push(try self.node(true, false, p));
+            }
+        }
+        self.leave();
+        Value::Seq(xs)
+    }
+
+    /// A key or a value of a block mapping: empty before `?`, `:` or the
+    /// end of the mapping.
+    fn block_part(ref self, path: str) throws (YamlError) -> Value {
+        let n = try self.peek();
+        if n.kind == scan::KEY || n.kind == scan::VALUE || n.kind == scan::BLOCK_END {
+            self.mark(path, n);
+            try self.count(1u64, n);
+            return Value::Null;
+        }
+        try self.node(true, true, path)
+    }
+
+    fn put(ref self, m: Mapping, k: Value, v: Value, at: Token) throws (YamlError) {
+        if m.contains(k) {
+            throw self.at(at, f"mapping key {pkg::write::flow_text(k)} appears twice; a mapping's keys must differ");
+        }
+        _ = m.insert(k, v);
+    }
+
+    fn key_hit(ref self, path: str, k: Value, at: Token) -> str {
+        if !self.locating { return ""; }
+        let p = path + key_seg(k);
+        if self.hit_key == 0 && p == self.want { self.hit_key = at.at + 1; }
+        p
+    }
+
+    fn block_map(ref self, path: str) throws (YamlError) -> Value {
+        _ = try self.next();
+        self.enter();
+        let m = Mapping::new();
+        loop {
+            let t = try self.peek();
+            if t.kind == scan::KEY {
+                _ = try self.next();
+                let kt = try self.peek();
+                let k = try self.block_part("\u{0}");
+                let p = self.key_hit(path, k, kt);
+                let v = Value::Null;
+                let n = try self.peek();
+                if n.kind == scan::VALUE {
+                    _ = try self.next();
+                    v = try self.block_part(p);
+                } else {
+                    self.mark(p, n);
+                    try self.count(1u64, n);
+                }
+                try self.put(m, k, v, kt);
+            } else if t.kind == scan::VALUE {
+                // `: v` with an empty key
+                _ = try self.next();
+                let p = self.key_hit(path, Value::Null, t);
+                try self.count(1u64, t);
+                let v = try self.block_part(p);
+                try self.put(m, Value::Null, v, t);
+            } else if t.kind == scan::BLOCK_END {
+                _ = try self.next();
+                break;
+            } else {
+                throw self.at(t, f"expected a mapping key, found {what(t)}; check the indentation");
+            }
+        }
+        self.leave();
+        Value::Map(m)
+    }
+
+    fn flow_seq(ref self, path: str) throws (YamlError) -> Value {
+        let open = try self.next();
+        self.enter();
+        let xs: List<Value> = List::new();
+        let first = true;
+        loop {
+            let t = try self.peek();
+            if t.kind == scan::FLOW_SEQ_END { break; }
+            if !first {
+                if t.kind != scan::FLOW_ENTRY {
+                    throw self.at(t, f"expected `,` or `]` in the sequence, found {what(t)}");
+                }
+                _ = try self.next();
+                let t2 = try self.peek();
+                if t2.kind == scan::FLOW_SEQ_END { break; }
+            }
+            first = false;
+            let t = try self.peek();
+            let p = if self.locating { f"{path}[{xs.len()}]" } else { "" };
+            if t.kind == scan::FLOW_ENTRY {
+                throw self.at(t, "an empty entry in a flow sequence; remove the extra `,` or write `null`");
+            }
+            if t.kind == scan::KEY || t.kind == scan::VALUE {
+                // a single pair: `[a: b]`
+                if t.kind == scan::KEY { _ = try self.next(); }
+                self.mark(p, t);
+                let m = Mapping::new();
+                let k = try self.flow_part(scan::FLOW_SEQ_END, "\u{0}");
+                let v = Value::Null;
+                let n = try self.peek();
+                if n.kind == scan::VALUE {
+                    _ = try self.next();
+                    v = try self.flow_part(scan::FLOW_SEQ_END, "\u{0}");
+                } else {
+                    try self.count(1u64, n);
+                }
+                _ = m.insert(k, v);
+                try self.count(1u64, t);
+                xs.push(Value::Map(m));
+            } else {
+                xs.push(try self.node(false, false, p));
+            }
+        }
+        _ = try self.next();
+        self.leave();
+        _ = open;
+        Value::Seq(xs)
+    }
+
+    /// A key or value in a flow collection: empty before `:`, `,` or `end`.
+    fn flow_part(ref self, end: i32, path: str) throws (YamlError) -> Value {
+        let n = try self.peek();
+        if n.kind == scan::VALUE || n.kind == scan::FLOW_ENTRY || n.kind == end {
+            self.mark(path, n);
+            try self.count(1u64, n);
+            return Value::Null;
+        }
+        try self.node(false, false, path)
+    }
+
+    fn flow_map(ref self, path: str) throws (YamlError) -> Value {
+        _ = try self.next();
+        self.enter();
+        let m = Mapping::new();
+        let first = true;
+        loop {
+            let t = try self.peek();
+            if t.kind == scan::FLOW_MAP_END { break; }
+            if !first {
+                if t.kind != scan::FLOW_ENTRY {
+                    throw self.at(t, f"expected `,` or `}}` in the mapping, found {what(t)}");
+                }
+                _ = try self.next();
+                let t2 = try self.peek();
+                if t2.kind == scan::FLOW_MAP_END { break; }
+            }
+            first = false;
+            let t = try self.peek();
+            if t.kind == scan::FLOW_ENTRY {
+                throw self.at(t, "an empty entry in a flow mapping; remove the extra `,`");
+            }
+            if t.kind == scan::KEY { _ = try self.next(); }
+            let kt = try self.peek();
+            let k = try self.flow_part(scan::FLOW_MAP_END, "\u{0}");
+            let p = self.key_hit(path, k, kt);
+            let v = Value::Null;
+            let n = try self.peek();
+            if n.kind == scan::VALUE {
+                _ = try self.next();
+                v = try self.flow_part(scan::FLOW_MAP_END, p);
+            } else {
+                self.mark(p, n);
+                try self.count(1u64, n);
+            }
+            try self.put(m, k, v, kt);
+        }
+        _ = try self.next();
+        self.leave();
+        Value::Map(m)
+    }
+}
+
+/// A core schema tag of a scalar type.
+fn scalar_tag(g: str) -> bool {
+    g == CORE + "str" || g == CORE + "null" || g == CORE + "bool" || g == CORE + "int" || g == CORE + "float"
+}
+
+/// `!!int` for a core tag, else the tag as written.
+fn short(g: str) -> str {
+    if g.starts_with(CORE) { "!!" + g[CORE.len():] } else { g }
+}
+
+/// A deep copy: an alias's node, so changing one does not change the
+/// other.
+pub fn copy(v: Value) -> Value {
+    match v {
+        Value::Seq(xs) => {
+            let out: List<Value> = List::with_capacity(xs.len());
+            for x in xs { out.push(copy(x)); }
+            Value::Seq(out)
+        },
+        Value::Map(m) => {
+            let out = Mapping::new();
+            for (k, x) in m.entries() { _ = out.insert(copy(k), copy(x)); }
+            Value::Map(out)
+        },
+        _ => v,
+    }
+}
+
+fn digits(s: str, from: usize, radix: u32) -> bool {
+    if from >= s.len() { return false; }
+    for i in from..s.len() {
+        let b = s.byte(i);
+        let ok = if radix == 8u32 {
+            b >= 0x30u8 && b <= 0x37u8
+        } else if radix == 16u32 {
+            (b >= 0x30u8 && b <= 0x39u8) || (b >= 0x61u8 && b <= 0x66u8) || (b >= 0x41u8 && b <= 0x46u8)
+        } else {
+            b >= 0x30u8 && b <= 0x39u8
+        };
+        if !ok { return false; }
+    }
+    true
+}
+
+fn is_digit(b: u8) -> bool { b >= 0x30u8 && b <= 0x39u8 }
+
+/// A plain scalar under the core schema: null, bool, int, float, else
+/// a string.
+pub fn resolve(s: str) -> Value {
+    let n = s.len();
+    if n == 0 { return Value::Null; }
+    let b = s.byte(0);
+    // most strings start with a letter that no other type can
+    if b >= 0x61u8 && b <= 0x7Au8 && b != 0x6Eu8 && b != 0x74u8 && b != 0x66u8 { return Value::Str(s); }
+    match s {
+        "~" | "null" | "Null" | "NULL" => return Value::Null,
+        "true" | "True" | "TRUE" => return Value::Bool(true),
+        "false" | "False" | "FALSE" => return Value::Bool(false),
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" => return Value::Float(f64::INFINITY),
+        "-.inf" | "-.Inf" | "-.INF" => return Value::Float(f64::NEG_INFINITY),
+        ".nan" | ".NaN" | ".NAN" => return Value::Float(f64::NAN),
+        _ => {},
+    }
+    if s.starts_with("0o") && digits(s, 2, 8u32) {
+        if let v: int = try? Int::parse_radix(s[2:], 8u32) { return Value::Int(v); }
+    }
+    if s.starts_with("0x") && digits(s, 2, 16u32) {
+        if let v: int = try? Int::parse_radix(s[2:], 16u32) { return Value::Int(v); }
+    }
+    let i = if b == 0x2Bu8 || b == 0x2Du8 { 1usize } else { 0usize };
+    if digits(s, i, 10u32) {
+        let t = if b == 0x2Bu8 { s[1:] } else { s };
+        if let v: int = try? Int::parse_radix(t, 10u32) { return Value::Int(v); }
+    }
+    // [-+]? ( . [0-9]+ | [0-9]+ ( . [0-9]* )? ) ( [eE] [-+]? [0-9]+ )?
+    let j = i;
+    let lead = 0usize;
+    while j < n && is_digit(s.byte(j)) {
+        j += 1;
+        lead += 1;
+    }
+    let frac = 0usize;
+    let dot = false;
+    if j < n && s.byte(j) == 0x2Eu8 {
+        dot = true;
+        j += 1;
+        while j < n && is_digit(s.byte(j)) {
+            j += 1;
+            frac += 1;
+        }
+    }
+    if lead == 0 && frac == 0 { return Value::Str(s); }
+    let mant_end = j;
+    if j < n && (s.byte(j) == 0x65u8 || s.byte(j) == 0x45u8) {
+        j += 1;
+        if j < n && (s.byte(j) == 0x2Bu8 || s.byte(j) == 0x2Du8) { j += 1; }
+        if !digits(s, j, 10u32) { return Value::Str(s); }
+        j = n;
+    }
+    if j != n { return Value::Str(s); }
+    // the forms `parse` may not take: `.5`, `1.`
+    let t = StrBuf::new();
+    if b == 0x2Du8 { t.push('-'); }
+    if lead == 0 { t.push('0'); }
+    t.push_str(s[i:mant_end]);
+    if dot && frac == 0 { t.push('0'); }
+    t.push_str(s[mant_end:]);
+    let x = try? t.to_str().parse::<f64>() ?? { return Value::Str(s); };
+    Value::Float(x)
+}

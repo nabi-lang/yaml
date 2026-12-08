@@ -1,0 +1,12 @@
+Package {
+    name: "yaml",
+    version: "0.1.0",
+    nabi_version: "0.1.13",
+    toolchain: "0.1",
+    description: "YAML 1.2 (core schema): Value tree, parser for every document of a stream, block and flow writer, typed encode/decode with #[derive(Yaml)]",
+    license: "MIT OR Apache-2.0",
+    repository: "https://github.com/nabi-lang/yaml",
+    keywords: ["yaml", "parser", "serialization", "encoding", "config"],
+    categories: ["encoding", "parser-implementations"],
+    deps: {},
+}

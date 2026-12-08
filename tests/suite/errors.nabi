@@ -1,0 +1,56 @@
+// Error messages: where they point and what they say to write.
+
+use sup::{err_of, expect};
+
+fn has(s: str, want: str) {
+    let e = err_of(s);
+    expect(e.contains(want), f"{s:?}: got {e:?}, want {want:?}");
+}
+
+#[test]
+fn positions() {
+    has("a: 1\nb: [1, 2\n", "3:1:");
+    has("a: 'x", "1:4:");
+    has("key: \"unclosed\n", "1:6:");
+    has("a:\n  b: 1\n c: 2\n", "3:2:");
+    has("é: [ü, ]]", "1:9:");
+}
+
+#[test]
+fn messages_say_what_to_write() {
+    has("a:\n\t- b\n", "indent with spaces");
+    has("a: 'x", "add the closing `'`");
+    has("a: \"x", "add the closing `\"`");
+    has("a: b: c\n", "quote the value");
+    has("a: 1\n- b\n", "expected a mapping key");
+    has("[a, b", "close it with `]` or `}`");
+    has("a: ]", "closes nothing");
+    has("a: \"\\q\"", "not a YAML escape");
+    has("a: \"\\x4\"", "takes 2 hex digits");
+    has("a: @x", "quote the value");
+    has("a: `x", "quote the value");
+    has("a: 1 #c\nb: 2#c\nc: \"x\"#c", "space before its `#`");
+    has("{a: 1, a: 2}", "appears twice");
+    has("key\nnext: 1", "mapping value is not allowed here");
+    has("[a]\nb\n", "expected the end of the document");
+    has("- a\nb: 1\n", "expected a `- ` entry");
+    has("--- |0\n x", "1 to 9");
+    has("&", "needs a name");
+    has("a: \u{7}", "control character U+0007");
+    has("- [a,\nb]", "indented more");
+    has("... x", "nothing but a comment");
+    has("a: |\n    x\n  y\n", "expected a mapping key");
+    has("? a\n?\tb: c", "a tab cannot indent");
+}
+
+#[test]
+fn error_api() {
+    _ = try pkg::parse("a: [1,\n  2,\n  ]]") catch e {
+        expect(e.line() == 3u32 && e.col() == 4u32, f"{e.line()}:{e.col()}");
+        expect(e.message().contains("closes nothing"), e.message());
+        expect(e.path() == "", "a read error has no path");
+        expect(f"{e:?}".starts_with("YamlError(3:4: "), f"{e:?}");
+        return;
+    };
+    panic("no error");
+}
