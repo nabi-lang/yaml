@@ -17,7 +17,7 @@ with `ToYaml` / `FromYaml` traits.
 nabi add yaml
 ```
 
-Needs Nabi 0.1.13 or later.
+Needs Nabi 0.2 or later.
 
 ## Usage
 
